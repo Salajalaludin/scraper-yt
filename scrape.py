@@ -26,9 +26,14 @@ Cara pakai:
     tapi key-nya akan tersimpan di riwayat terminal.
     Lihat semua opsi dengan: python scrape.py --help
 
-Input: --input file .xlsx/.csv/.tsv (kolom No, Nama Wisata, Kab/Kota, Kategori, dan
-opsional kolom "Kata Kunci"), file .txt (satu kata kunci per baris), atau ketik langsung
-dengan --kata-kunci "Pantai Anyer" "Curug Lalay".
+Input: --input file .xlsx/.csv/.tsv (kolom dikenali dari judulnya: Nama Wisata,
+Kab/Kota, Kategori, No, dan opsional "Kata Kunci"), file .txt (satu kata kunci per
+baris), atau ketik langsung dengan --kata-kunci "Pantai Anyer" "Curug Lalay".
+Tanpa pencarian (jauh lebih hemat kuota): --video URL/ID... atau --channel @handle...
+
+Kenyamanan: --batas-kuota 5000 (berhenti rapi di batas), --workers 4 (komentar paralel),
+Ctrl+C menyimpan hasil yang sudah terambil, dan komentar video yang terpotong dilanjutkan
+dari checkpoint di run berikutnya.
 
 Hasil: hasil_youtube.xlsx (sheet "Video", "Komentar", dan "Transkrip" kalau diminta).
 Format lain lewat --format: csv, tsv, json, jsonl, atau beberapa sekaligus (xlsx,csv).
@@ -52,8 +57,10 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
@@ -120,16 +127,35 @@ DURASI_MAKS_SHORTS = 180         # Shorts maks. 3 menit; video lebih panjang pas
 AMBANG_KOMENTAR_BESAR = 5_000    # peringatan kalau --max-komentar -1 bertemu video seramai ini
 PANJANG_BAGIAN_TRANSKRIP = 30_000
 
-# Judul kolom (huruf kecil) yang dikenali di file input
-JUDUL_KATA_KUNCI = {"kata kunci", "kata_kunci", "katakunci", "keyword", "keywords", "query"}
-JUDUL_SATU_KOLOM = JUDUL_KATA_KUNCI | {"nama", "nama wisata", "nama tempat", "tempat wisata"}
+# Judul kolom (huruf kecil) yang dikenali di file input. Selain daftar ini, judul yang
+# memuat "nama" = nama wisata, "kab"/"kota"/"lokasi" = Kab/Kota, "kategori"/"jenis" = Kategori.
+JUDUL_KATA_KUNCI = {"kata kunci", "katakunci", "keyword", "keywords", "query"}
+JUDUL_NO = {"no", "nomor", "nomer", "#", "no urut"}
+JUDUL_NAMA = {"wisata", "tempat wisata", "objek wisata", "destinasi", "tempat", "name"}
+
+# Mode tanpa pencarian (--video / --channel)
+POLA_URL_VIDEO = re.compile(r"(?:[?&]v=|youtu\.be/|/shorts/|/embed/|/live/|/v/)"
+                            r"([A-Za-z0-9_-]{11})")
+POLA_CHANNEL = [
+    (re.compile(r"^(UC[\w-]{22})$"), "id"),
+    (re.compile(r"youtube\.com/channel/(UC[\w-]{22})"), "id"),
+    (re.compile(r"^(@[\w.\-]+)$"), "forHandle"),
+    (re.compile(r"youtube\.com/(@[\w.\-]+)"), "forHandle"),
+    (re.compile(r"youtube\.com/user/([\w.\-]+)"), "forUsername"),
+    # Handle tanpa "@": di PowerShell, @nama tanpa tanda kutip dibaca sebagai splatting
+    # dan hilang sebelum sampai ke Python, jadi nama polos juga diterima.
+    (re.compile(r"^([A-Za-z0-9][\w.\-]{2,29})$"), "forHandle"),
+]
 
 # Format output. xlsx dan json: satu file berisi semua sheet; lainnya: satu file per sheet.
 FORMAT_OUTPUT = ("xlsx", "csv", "tsv", "json", "jsonl")
 FORMAT_SATU_FILE = {"xlsx", "json"}
 
-KOLOM_WISATA = ["No", "Nama Wisata", "Kab/Kota", "Kategori", "Kata Kunci"]
-KOLOM_VIDEO = KOLOM_WISATA + [
+# "Kelompok" = tempat wisata / kata kunci / nama channel / "Video langsung";
+# "Jenis Sumber" = asal kelompok itu (lihat JENIS_SUMBER).
+KOLOM_KELOMPOK = ["No", "Kelompok", "Jenis Sumber", "Kab/Kota", "Kategori", "Kata Kunci"]
+JENIS_SUMBER = {"cari": "Pencarian", "channel": "Channel", "video": "Video"}
+KOLOM_VIDEO = KOLOM_KELOMPOK + [
     "Status", "Urutan", "Video ID", "URL", "Judul", "Nama Channel", "Tanggal Upload (UTC)",
     "Jumlah Views", "Jumlah Like", "Jumlah Komentar", "Status Komentar",
     "Komentar Terambil", "Balasan Terambil", "Jumlah Subscriber",
@@ -141,15 +167,16 @@ KOLOM_VIDEO = KOLOM_WISATA + [
     "Tanggal Scrape (UTC)", "Tanggal Scrape Komentar (UTC)",
 ]
 KOLOM_KOMENTAR = [
-    "No", "Nama Wisata", "Video ID", "Judul Video", "Jenis", "ID Komentar",
+    "No", "Kelompok", "Video ID", "Judul Video", "Jenis", "ID Komentar",
     "ID Komentar Induk", "Penulis", "ID Channel Penulis", "Isi Komentar",
     "Jumlah Like Komentar", "Jumlah Balasan", "Tanggal Komentar (UTC)",
     "Tanggal Diedit (UTC)",
 ]
-KOLOM_TRANSKRIP = ["No", "Nama Wisata", "Video ID", "Judul Video", "Bahasa",
+KOLOM_TRANSKRIP = ["No", "Kelompok", "Video ID", "Judul Video", "Bahasa",
                    "Otomatis", "Bagian", "Transkrip"]
 LEBAR_KOLOM = {
-    "Nama Wisata": 28, "Kab/Kota": 18, "Kategori": 16, "Kata Kunci": 34, "Status": 20,
+    "Kelompok": 28, "Jenis Sumber": 14, "Kab/Kota": 18, "Kategori": 16, "Kata Kunci": 34,
+    "Status": 20,
     "Video ID": 14, "URL": 44, "Judul": 50, "Judul Video": 50, "Nama Channel": 24,
     "Tanggal Upload (UTC)": 20, "Status Komentar": 20, "Deskripsi": 60, "Tag": 40,
     "Topik": 30, "Thumbnail": 44, "Lokasi Rekam (lat, long)": 22, "Channel ID": 26,
@@ -159,12 +186,25 @@ LEBAR_KOLOM = {
     "Tanggal Scrape Komentar (UTC)": 20, "Status Transkrip": 22, "Transkrip": 100,
 }
 
-# Satu koneksi dipakai ulang (HTTP keep-alive): jauh lebih cepat untuk ribuan request
+# Satu koneksi dipakai ulang (HTTP keep-alive): jauh lebih cepat untuk ribuan request.
+# Pool koneksi diperbesar supaya cukup untuk beberapa worker (--workers).
 SESI = requests.Session()
+SESI.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=32))
+# Diset saat Ctrl+C / error fatal: worker yang sedang berjalan berhenti di request berikutnya
+HENTIKAN = threading.Event()
+KUNCI_FILE = threading.Lock()  # tulis cache JSONL dari beberapa worker
 
 
 class QuotaHabis(Exception):
     pass
+
+
+class BatasKuotaTercapai(QuotaHabis):
+    """Batas --batas-kuota run ini tercapai (kuota proyek sebenarnya masih ada)."""
+
+
+class Dihentikan(Exception):
+    """Request dibatalkan karena program sedang dihentikan (Ctrl+C)."""
 
 
 class ApiError(Exception):
@@ -192,18 +232,27 @@ def alasan_berhenti(e):
     if isinstance(e, KeyTidakTersedia):
         return ("Tidak ada API key yang bisa dipakai lagi (sebagian habis kuota, sisanya "
                 "bermasalah)")
+    if isinstance(e, BatasKuotaTercapai):
+        return str(e)
     return "Kuota harian habis"
 
 
 class PengelolaKey:
-    """Kelola 1 atau lebih API key; otomatis beralih key saat kuota habis."""
+    """Kelola 1 atau lebih API key; otomatis beralih key saat kuota habis.
 
-    def __init__(self, keys):
+    Aman dipakai beberapa thread sekaligus. `batas` = batas kuota run ini (--batas-kuota);
+    0/None berarti tanpa batas.
+    """
+
+    def __init__(self, keys, batas=None):
         self.keys = list(dict.fromkeys(k.strip() for k in keys if k and k.strip()))
         self.indeks = 0
         self.status = ["aktif"] * len(self.keys)  # aktif | kuota_habis | bermasalah
         self.pesan_masalah = {}  # idx -> pesan error
         self.kuota = [Counter() for _ in self.keys]
+        self.batas = batas or 0
+        self.terpakai = 0
+        self.lock = threading.RLock()
 
     @property
     def banyak(self):
@@ -214,29 +263,49 @@ class PengelolaKey:
         return f"Key #{i + 1}/{len(self.keys)}" if self.banyak else "API key"
 
     def aktif(self):
-        while self.indeks < len(self.keys) and self.status[self.indeks] != "aktif":
-            self.indeks += 1
-        if self.indeks >= len(self.keys):
-            return None, None
-        return self.indeks, self.keys[self.indeks]
+        with self.lock:
+            while self.indeks < len(self.keys) and self.status[self.indeks] != "aktif":
+                self.indeks += 1
+            if self.indeks >= len(self.keys):
+                return None, None
+            return self.indeks, self.keys[self.indeks]
+
+    def cek_batas(self, endpoint):
+        """Tolak request kalau biayanya akan melewati --batas-kuota."""
+        biaya = BIAYA_KUOTA.get(endpoint, 1)
+        with self.lock:
+            if self.batas and self.terpakai + biaya > self.batas:
+                raise BatasKuotaTercapai(
+                    f"Batas kuota run ini tercapai (--batas-kuota {ribuan(self.batas)}; "
+                    f"terpakai {ribuan(self.terpakai)}, {endpoint} butuh {biaya} unit)")
 
     def catat_kuota(self, idx, endpoint):
-        self.kuota[idx][endpoint] += BIAYA_KUOTA.get(endpoint, 1)
+        with self.lock:
+            biaya = BIAYA_KUOTA.get(endpoint, 1)
+            self.kuota[idx][endpoint] += biaya
+            self.terpakai += biaya
 
     def total_kuota(self):
         total = Counter()
-        for c in self.kuota:
-            total.update(c)
+        with self.lock:
+            for c in self.kuota:
+                total.update(c)
         return total
 
     def tandai_habis(self, idx):
-        self.status[idx] = "kuota_habis"
-        return self._pindah(idx, "kuota harian habis")
+        with self.lock:
+            if self.status[idx] != "aktif":  # sudah ditandai worker lain
+                return self.aktif()[0] is not None
+            self.status[idx] = "kuota_habis"
+            return self._pindah(idx, "kuota harian habis")
 
     def tandai_bermasalah(self, idx, err):
-        self.status[idx] = "bermasalah"
-        self.pesan_masalah[idx] = str(err)
-        return self._pindah(idx, f"bermasalah ({err})")
+        with self.lock:
+            if self.status[idx] != "aktif":
+                return self.aktif()[0] is not None
+            self.status[idx] = "bermasalah"
+            self.pesan_masalah[idx] = str(err)
+            return self._pindah(idx, f"bermasalah ({err})")
 
     def _pindah(self, idx_lama, alasan):
         berikut, _ = self.aktif()
@@ -246,7 +315,8 @@ class PengelolaKey:
         return False
 
     def semua_bermasalah(self):
-        return bool(self.keys) and all(s == "bermasalah" for s in self.status)
+        with self.lock:
+            return bool(self.keys) and all(s == "bermasalah" for s in self.status)
 
 
 # ---------------------------------------------------------------------------
@@ -359,6 +429,9 @@ def api_get(endpoint, keys, **params):
         pindah_key = False
         for percobaan in range(maks_percobaan):
             masih_bisa = percobaan < maks_percobaan - 1
+            if HENTIKAN.is_set():
+                raise Dihentikan()
+            pool.cek_batas(endpoint)
             try:
                 r = SESI.get(API + endpoint, params=req_params, timeout=30)
             except requests.RequestException as e:
@@ -527,9 +600,38 @@ def baca_jsonl(path):
 
 
 def tambah_jsonl(path, data):
-    buat_folder_untuk(path)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(data, ensure_ascii=False) + "\n")
+    baris = json.dumps(data, ensure_ascii=False) + "\n"
+    with KUNCI_FILE:
+        buat_folder_untuk(path)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(baris)
+
+
+def peta_paralel(fungsi, daftar, workers):
+    """Jalankan fungsi(x) untuk tiap x; hasilkan (x, hasil) sesuai urutan selesai.
+
+    workers <= 1: berurutan seperti biasa. Kalau terjadi Ctrl+C/error di thread utama,
+    HENTIKAN diset supaya worker berhenti di request berikutnya, lalu ditunggu selesai.
+    """
+    if workers <= 1:
+        for x in daftar:
+            yield x, fungsi(x)
+        return
+    ex = ThreadPoolExecutor(max_workers=workers)
+    futures = {ex.submit(fungsi, x): x for x in daftar}
+    sisa = set(futures)
+    try:
+        while sisa:
+            # Menunggu dengan timeout pendek: di Windows, menunggu tanpa batas waktu tidak bisa
+            # disela Ctrl+C sampai semua worker selesai.
+            selesai, sisa = wait(sisa, timeout=0.5, return_when=FIRST_COMPLETED)
+            for f in selesai:
+                yield futures[f], f.result()
+    except BaseException:
+        HENTIKAN.set()
+        raise
+    finally:
+        ex.shutdown(wait=True, cancel_futures=True)
 
 
 # ---------------------------------------------------------------------------
@@ -550,13 +652,31 @@ def dari_kata_kunci(daftar):
     return hasil
 
 
+def jenis_kolom(judul):
+    """Tebak isi kolom dari judulnya: no, nama, lokasi, kategori, kata_kunci, atau None."""
+    j = re.sub(r"[\s_]+", " ", rapikan(judul).lower()).strip(" :.")
+    if j in JUDUL_KATA_KUNCI:
+        return "kata_kunci"
+    if j in JUDUL_NO:
+        return "no"
+    # lokasi dicek sebelum nama, supaya "Nama Kab/Kota" tidak dianggap nama wisata
+    if any(x in j for x in ("kab", "kota", "lokasi", "daerah", "kecamatan")):
+        return "lokasi"
+    if any(x in j for x in ("kategori", "jenis", "category", "tipe")):
+        return "kategori"
+    if "nama" in j or j in JUDUL_NAMA:
+        return "nama"
+    return None
+
+
 def dari_tabel(baris_baris):
     """Baris tabel (Excel/CSV) -> daftar tempat.
 
-    Baris pertama adalah judul kolom. Kolom dibaca berdasarkan posisi: A No, B Nama Wisata,
-    C Kab/Kota, D Kategori. Kalau ada kolom berjudul "Kata Kunci" (atau "Keyword"), isinya
-    dipakai apa adanya sebagai kata kunci pencarian. Tabel yang hanya punya satu kolom
-    dianggap daftar kata kunci.
+    Baris pertama adalah judul kolom. Kolom dikenali dari judulnya (mis. "Nama Wisata",
+    "Kab/Kota", "Kategori", "No", "Kata Kunci"), jadi urutan kolom bebas. Kalau kolom nama
+    tidak dikenali, kolom dibaca berdasarkan posisi: A No, B Nama Wisata, C Kab/Kota,
+    D Kategori. Isi kolom "Kata Kunci" dipakai apa adanya sebagai kata kunci pencarian.
+    Tabel yang hanya punya satu kolom dianggap daftar kata kunci.
     """
     rapi = []
     for b in baris_baris:
@@ -567,25 +687,107 @@ def dari_tabel(baris_baris):
             rapi.append(b)
     if not rapi:
         return []
-    judul = [rapikan(x).lower() for x in rapi[0]]
+    judul = [rapikan(x) for x in rapi[0]]
     if max(len(b) for b in rapi) == 1:
-        isi = rapi[1:] if judul[0] in JUDUL_SATU_KOLOM else rapi
+        isi = rapi[1:] if jenis_kolom(judul[0]) in ("kata_kunci", "nama") else rapi
         return dari_kata_kunci(b[0] for b in isi)
 
-    i_kk = next((i for i, j in enumerate(judul) if j in JUDUL_KATA_KUNCI), None)
+    peta = {}
+    for i, j in enumerate(judul):
+        jenis = jenis_kolom(j)
+        if jenis and jenis not in peta:
+            peta[jenis] = i
+    if "nama" in peta:
+        kolom = peta
+        nama_kolom = {"no": "No", "nama": "Kelompok (nama)", "lokasi": "Kab/Kota",
+                      "kategori": "Kategori", "kata_kunci": "Kata Kunci"}
+        print("Kolom input dikenali dari judul: " + ", ".join(
+            f"{nama_kolom[k]} = kolom {get_column_letter(i + 1)} ('{judul[i]}')"
+            for k, i in sorted(kolom.items(), key=lambda x: x[1])))
+    else:
+        kolom = {k: i for k, i in (("no", 0), ("nama", 1), ("lokasi", 2), ("kategori", 3))
+                 if i != peta.get("kata_kunci")}
+        if "kata_kunci" in peta:
+            kolom["kata_kunci"] = peta["kata_kunci"]
+        print("Judul kolom nama tidak dikenali; kolom dibaca berdasarkan posisi "
+              "(A No, B Nama -> Kelompok, C Kab/Kota, D Kategori).")
 
-    def sel(b, i):
-        return "" if i == i_kk or len(b) <= i or kosong(b[i]) else rapikan(b[i])
+    def sel(b, jenis):
+        i = kolom.get(jenis)
+        return "" if i is None or len(b) <= i or kosong(b[i]) else rapikan(b[i])
 
     hasil = []
     for b in rapi[1:]:
-        kk = rapikan(b[i_kk]) if i_kk is not None and len(b) > i_kk else ""
-        nama = sel(b, 1) or kk
+        kk = sel(b, "kata_kunci")
+        nama = sel(b, "nama") or kk
         if not nama:
             continue
-        no = b[0] if i_kk != 0 and not kosong(b[0]) else len(hasil) + 1
-        hasil.append({"no": no, "nama": nama, "lokasi": sel(b, 2), "kategori": sel(b, 3),
-                      "kata_kunci": kk})
+        i_no = kolom.get("no")
+        no = b[i_no] if i_no is not None and len(b) > i_no and not kosong(b[i_no]) \
+            else len(hasil) + 1
+        hasil.append({"no": no, "nama": nama, "lokasi": sel(b, "lokasi"),
+                      "kategori": sel(b, "kategori"), "kata_kunci": kk})
+    return hasil
+
+
+def token_dari(nilai_nilai):
+    """Nilai CLI -> token. Nilai yang berupa file .txt/.csv/.tsv dibaca isinya."""
+    for x in nilai_nilai:
+        if os.path.isfile(x) and os.path.splitext(x)[1].lower() in (".txt", ".csv", ".tsv"):
+            yield from (t for t in re.split(r"[\s,;]+", baca_teks(x)) if t)
+        else:
+            yield x.strip()
+
+
+def ambil_video_id(teks):
+    """ID video dari ID polos atau URL YouTube (watch?v=, youtu.be/, shorts/, embed/, live/)."""
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", teks):
+        return teks
+    m = POLA_URL_VIDEO.search(teks)
+    return m.group(1) if m else None
+
+
+def jenis_channel(teks):
+    """Channel -> (parameter channels.list, nilai): ID UC..., @handle/handle, atau URL."""
+    for pola, param in POLA_CHANNEL:
+        m = pola.search(teks)
+        if m:
+            nilai = m.group(1)
+            if param == "forHandle" and not nilai.startswith("@"):
+                nilai = "@" + nilai
+            return param, nilai
+    return None
+
+
+def dari_video(nilai_nilai):
+    """--video -> satu kelompok berisi video yang diminta (tanpa pencarian)."""
+    ids = []
+    for t in token_dari(nilai_nilai):
+        vid = ambil_video_id(t)
+        if vid:
+            ids.append(vid)
+        else:
+            print(f"! '{t}' bukan URL/ID video YouTube; dilewati")
+    ids = list(dict.fromkeys(ids))
+    if not ids:
+        return []
+    return [{"no": 1, "nama": "Video langsung", "lokasi": "", "kategori": "", "kata_kunci": "",
+             "jenis": "video", "ids": ids, "maks": len(ids)}]
+
+
+def dari_channel(nilai_nilai):
+    """--channel -> satu kelompok per channel (video terbaru dari playlist uploads)."""
+    hasil = []
+    for t in dict.fromkeys(token_dari(nilai_nilai)):
+        if os.path.splitext(t)[1].lower() in (".txt", ".csv", ".tsv"):
+            print(f"! File '{t}' tidak ditemukan; dilewati")
+            continue
+        if not jenis_channel(t):
+            print(f"! '{t}' tidak dikenali sebagai channel (pakai handle, ID UC..., atau URL "
+                  "youtube.com/@handle / youtube.com/channel/UC...); dilewati")
+            continue
+        hasil.append({"no": len(hasil) + 1, "nama": t, "lokasi": "", "kategori": "",
+                      "kata_kunci": t, "jenis": "channel", "ref": t})
     return hasil
 
 
@@ -653,27 +855,102 @@ def cari_di_cache(cache, kunci_q, perlu):
     jadi hasilnya tetap dipakai walau lebih sedikit dari `perlu`. Format lama (list ID)
     tetap dibaca; karena tidak ada info "habis", dipakai kalau maxResults-nya >= perlu.
     """
+    isi = entri_cache(cache, kunci_q, perlu)
+    return None if isi is None else isi["ids"]
+
+
+def entri_cache(cache, kunci_q, perlu):
+    """Seperti cari_di_cache, tapi mengembalikan seluruh isi entri ({"ids", "habis", ...})."""
     terbaik = None
     for kunci, isi in cache.items():
         teks, _, n = kunci.rpartition("|")
         if teks != kunci_q or not n.isdigit():
             continue
         n = int(n)
-        if isinstance(isi, dict):
-            ids, habis = isi.get("ids") or [], bool(isi.get("habis"))
-        else:
-            ids, habis = isi, False
-        if (n >= perlu or habis) and (terbaik is None or n > terbaik[0]):
-            terbaik = (n, ids)
+        if not isinstance(isi, dict):
+            isi = {"ids": isi}
+        isi = {**isi, "ids": isi.get("ids") or []}
+        if (n >= perlu or isi.get("habis")) and (terbaik is None or n > terbaik[0]):
+            terbaik = (n, isi)
     return None if terbaik is None else terbaik[1]
 
 
+def kunci_channel(ref):
+    """Kunci cache channel. Dinormalkan supaya @X, X, dan youtube.com/@X berbagi cache."""
+    param, nilai = jenis_channel(ref)
+    return f"[channel] {param}={nilai if param == 'id' else nilai.lower()}"
+
+
+def ambil_upload_channel(st, ref, perlu):
+    """Video terbaru sebuah channel lewat playlist uploads (1 unit + 1 unit per 50 video)."""
+    param, nilai = jenis_channel(ref)
+    data = api_get("channels", st.keys, part="snippet,contentDetails", **{param: nilai})
+    items = data.get("items") or []
+    if not items:
+        print(f"! Channel '{ref}' tidak ditemukan")
+        return {"ids": [], "habis": True, "judul": None}
+    ch = items[0]
+    uploads = ch.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
+    ids, token = [], None
+    while uploads and len(ids) < perlu:
+        params = dict(part="contentDetails", playlistId=uploads, maxResults=50)
+        if token:
+            params["pageToken"] = token
+        try:
+            d = api_get("playlistItems", st.keys, **params)
+        except ApiError as e:
+            if e.reason != "playlistNotFound":  # channel tanpa video
+                raise
+            token = None
+            break
+        items = d.get("items", [])
+        ids += [it["contentDetails"]["videoId"] for it in items
+                if it.get("contentDetails", {}).get("videoId")]
+        token = d.get("nextPageToken")
+        if not token or not items:
+            break
+    return {"ids": list(dict.fromkeys(ids)), "habis": not token,
+            "judul": ch.get("snippet", {}).get("title"), "channel_id": ch.get("id")}
+
+
 def cari_video(a, st, wisata, cache):
-    """Langkah 1: cari video per tempat wisata (100 unit kuota per pencarian)."""
+    """Langkah 1: kandidat video per kelompok.
+
+    Kata kunci: search.list (100 unit). Channel: playlist uploads (1 unit per 50 video).
+    Video langsung: 0 unit. Hasil disimpan di cache supaya run berikutnya konsisten.
+    """
     perlu = min(HASIL_PENCARIAN, a.max_video + CADANGAN_PENCARIAN)
     for i, w in enumerate(wisata, 1):
-        q = kata_kunci(w, a.wilayah)
-        w["q"] = q
+        q = w["q"]
+        jenis = w.get("jenis", "cari")
+        if jenis == "video":
+            w["hasil_cari"] = w["ids"]
+            print(f"[{i}/{len(wisata)}] {w['nama']} -> {len(w['ids'])} video")
+            continue
+        if jenis == "channel":
+            perlu_ch = math.ceil((a.max_video + CADANGAN_PENCARIAN) / 50) * 50
+            kunci = kunci_channel(w["ref"])
+            isi = entri_cache(cache, kunci, perlu_ch)
+            if isi is None and not st.quota_habis and not a.dry_run:
+                try:
+                    isi = ambil_upload_channel(st, w["ref"], perlu_ch)
+                except QuotaHabis as e:
+                    st.quota_habis = True
+                    print(f"! {alasan_berhenti(e)} saat mengambil daftar video channel.")
+                except ApiError as e:
+                    print(f"! Daftar video channel '{w['ref']}' gagal diambil: {e}")
+                else:
+                    cache[f"{kunci}|{perlu_ch}"] = isi
+                    tulis_json(a.cache, cache)
+            if isi is not None:
+                w["nama"] = isi.get("judul") or w["nama"]
+                w["hasil_cari"] = isi["ids"]
+                status = f"{len(isi['ids'])} video"
+            else:
+                status = (f"perlu diambil (~{1 + perlu_ch // 50} unit)" if a.dry_run
+                          else "belum diambil")
+            print(f"[{i}/{len(wisata)}] channel {w['ref']} -> {status}")
+            continue
         kunci = kunci_pencarian(q, a.urutan_video, a.setelah_tanggal)
         hasil = cari_di_cache(cache, kunci, perlu)
         if hasil is None and not st.quota_habis and not a.dry_run:
@@ -725,8 +1002,9 @@ def pilih_video(wisata, max_video, detail, dicek, alasan_ditolak, ekstra=0):
             w["video_ids"] = None
             continue
         pilihan, tambahan, ada_belum_dicek = [], 0, False
+        maks = w.get("maks", max_video)  # kelompok --video: semua video yang diminta
         for vid in dict.fromkeys(w["hasil_cari"]):
-            if len(pilihan) >= max_video:
+            if len(pilihan) >= maks:
                 if not ada_belum_dicek or tambahan >= ekstra:
                     break
                 if vid not in dicek and vid not in pemilik:
@@ -785,8 +1063,12 @@ def adalah_shorts(vid, detik, cache, sementara=None):
 
 
 def ambil_detail_video(a, st, wisata):
-    """Langkah 2: pilih video dan ambil detailnya (1 unit per 50 video)."""
-    detail, dicek = {}, set()
+    """Langkah 2: pilih video dan ambil detailnya (1 unit per 50 video).
+
+    Hasilnya diisi langsung ke st.detail / st.dicek / st.nama_kategori / st.dilewati,
+    supaya yang sudah terambil tetap bisa disimpan kalau program dihentikan (Ctrl+C).
+    """
+    detail, dicek = st.detail, st.dicek
     cache_shorts = baca_json(a.cache_shorts, "cache Shorts") if a.skip_shorts else {}
     shorts_sementara = {}
     jumlah_shorts_awal = len(cache_shorts)
@@ -814,6 +1096,16 @@ def ambil_detail_video(a, st, wisata):
                     for it in data.get("items", []):
                         detail[it["id"]] = it
                     dicek.update(grup)
+                if a.skip_shorts and a.workers > 1:
+                    # Cek Shorts (HEAD ke youtube.com) dijalankan paralel lebih dulu; hasilnya
+                    # tersimpan di cache, jadi pilih_video tinggal membacanya.
+                    cek = [v for v in perlu_cek if v in detail and v not in cache_shorts
+                           and v not in shorts_sementara]
+                    for _ in peta_paralel(
+                            lambda v: adalah_shorts(v, durasi_detik(detail[v].get(
+                                "contentDetails", {}).get("duration")), cache_shorts,
+                                shorts_sementara), cek, a.workers):
+                        pass
             except QuotaHabis as e:
                 st.quota_habis = True
                 bisa_ambil = False
@@ -826,42 +1118,39 @@ def ambil_detail_video(a, st, wisata):
         if a.skip_shorts and len(cache_shorts) != jumlah_shorts_awal:
             tulis_json(a.cache_shorts, cache_shorts)
 
-    dilewati = Counter()
     for w in wisata:
         for vid, jenis, alasan in w["dilewati"]:
-            dilewati[jenis] += 1
+            st.dilewati[jenis] += 1
             print(f"  - {vid} dilewati untuk '{w['nama']}' ({alasan})")
-        ids = w["video_ids"]
-        if ids is not None and w["hasil_cari"] and len(ids) < a.max_video:
-            print(f"  Catatan: '{w['nama']}' hanya mendapat {len(ids)} dari {a.max_video} "
-                  "video (kandidat hasil pencarian sudah habis)")
+        ids, maks = w["video_ids"], w.get("maks", a.max_video)
+        if ids is not None and w["hasil_cari"] and len(ids) < maks:
+            print(f"  Catatan: '{w['nama']}' hanya mendapat {len(ids)} dari {maks} "
+                  "video (kandidat sudah habis)")
 
-    terpilih = [v for w in wisata for v in (w["video_ids"] or [])]
-    belum = [v for v in terpilih if v not in dicek]
-    if belum:
-        st.belum_lengkap.append(f"detail {len(belum)} video belum diambil")
-
-    nama_kategori = {}
     if detail and not st.quota_habis:
         try:
             data = api_get("videoCategories", st.keys, part="snippet", regionCode="ID")
-            nama_kategori = {it["id"]: it["snippet"]["title"] for it in data.get("items", [])}
+            st.nama_kategori.update(
+                {it["id"]: it["snippet"]["title"] for it in data.get("items", [])})
         except QuotaHabis as e:
             st.quota_habis = True
             print(f"! {alasan_berhenti(e)} saat mengambil nama kategori YouTube.")
         except ApiError as e:
             print(f"! Nama kategori YouTube gagal diambil: {e}")
-    if detail and not nama_kategori:
+    if detail and not st.nama_kategori:
         st.belum_lengkap.append("nama kategori YouTube belum diambil")
 
-    video = {v: detail[v] for v in terpilih if v in detail}
-    return video, nama_kategori, dilewati
+
+def video_terpilih(wisata, detail):
+    """vid -> detail, untuk video terpilih yang detailnya sudah ada (urut sesuai input)."""
+    terpilih = [v for w in wisata for v in (w["video_ids"] or [])]
+    return {v: detail[v] for v in terpilih if v in detail}
 
 
 def ambil_channel(a, st, video):
-    """Langkah 3: data channel (1 unit per 50 channel)."""
+    """Langkah 3: data channel (1 unit per 50 channel), diisi ke st.channel."""
     channel_ids = list(dict.fromkeys(v["snippet"]["channelId"] for v in video.values()))
-    channel = {}
+    channel = st.channel
     if channel_ids and not st.quota_habis:
         try:
             for grup in potong(channel_ids):
@@ -878,7 +1167,6 @@ def ambil_channel(a, st, video):
             st.belum_lengkap.append("data channel belum lengkap")
     elif channel_ids:
         st.belum_lengkap.append("data channel belum diambil")
-    return channel
 
 
 # ---------------------------------------------------------------------------
@@ -917,29 +1205,81 @@ def ambil_balasan(key, id_induk, batas=None):
     return hasil if batas is None else hasil[:batas]
 
 
-def ambil_komentar(key, vid, batas, urutan, max_balasan):
+class ProgresKomentar:
+    """Checkpoint komentar video yang terhenti di tengah (kuota habis, Ctrl+C, error).
+
+    Disimpan per video + opsi: baris yang sudah terambil dan token halaman berikutnya,
+    supaya run berikutnya melanjutkan dari situ, bukan mengulang dari halaman pertama.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.data = baca_json(path, "checkpoint komentar")
+
+    def ambil(self, vid, opsi):
+        with self.lock:
+            return self.data.get(f"{vid}|{opsi}")
+
+    def simpan(self, vid, opsi, isi):
+        with self.lock:
+            self.data[f"{vid}|{opsi}"] = isi
+            tulis_json(self.path, self.data)
+
+    def hapus(self, vid, opsi):
+        with self.lock:
+            if self.data.pop(f"{vid}|{opsi}", None) is not None:
+                tulis_json(self.path, self.data)
+
+
+def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None):
     """Ambil komentar utama (dan balasannya) untuk satu video.
 
     batas/max_balasan = None berarti semua. Mengembalikan (baris, lengkap, status).
     lengkap=False berarti ada error sementara, jadi hasilnya tidak boleh disimpan ke cache
     dan video ini perlu diambil ulang nanti. Error permanen (komentar dinonaktifkan, video
     hilang, tidak diizinkan) dicatat sebagai status dan dianggap lengkap.
-    QuotaHabis tidak ditangkap di sini, supaya komentar yang terpotong tidak terpakai.
+
+    Kalau terhenti di tengah (QuotaHabis, Ctrl+C, error sementara), baris sampai halaman
+    utuh terakhir disimpan ke `progres` dan exception-nya diteruskan (kecuali error
+    sementara). Pemanggilan berikutnya dengan `progres` yang sama melanjutkan dari situ.
     """
     tanpa_balasan = max_balasan == 0
     bagian = "snippet" if tanpa_balasan else "snippet,replies"
-    daftar, utama, token, lengkap, dilihat = [], 0, None, True, set()
+    cp = progres.ambil(vid, opsi) if progres else None
+    if cp:
+        daftar, utama, token = list(cp["baris"]), cp["utama"], cp["token"]
+        dilihat = set(cp.get("dilihat") or [])
+        print(f"  komentar {vid}: lanjut dari checkpoint ({utama} komentar sudah terambil)")
+    else:
+        daftar, utama, token, dilihat = [], 0, None, set()
+    lengkap, halaman_ke = True, 0
+    # Urutan komentar bisa bergeser sejak checkpoint dibuat: jangan ambil komentar yang sama 2x
+    id_ada = {b[1] for b in daftar if b[0] == "Komentar"}
+    awal = (len(daftar), utama, token)  # keadaan di awal halaman yang sedang diambil
+
+    def simpan_checkpoint():
+        n, u, t = awal
+        if progres and n and t:  # ada yang sudah terambil dan masih ada halaman berikutnya
+            progres.simpan(vid, opsi, {"baris": daftar[:n], "utama": u, "token": t,
+                                       "dilihat": sorted(dilihat), "disimpan": sekarang_utc()})
+
     try:
         while batas is None or utama < batas:
+            awal = (len(daftar), utama, token)
             params = dict(part=bagian, videoId=vid, textFormat="plainText", order=urutan,
                           maxResults=100 if batas is None else min(100, batas - utama))
             if token:
                 params["pageToken"] = token
             data = api_get("commentThreads", key, **params)
+            halaman_ke += 1
             items = data.get("items", [])
             for it in items:
                 total_balasan = angka(it["snippet"].get("totalReplyCount")) or 0
                 induk = it["snippet"]["topLevelComment"]
+                if induk["id"] in id_ada:
+                    continue
+                id_ada.add(induk["id"])
                 daftar.append(baris_komentar_dari(induk, "Komentar", total_balasan))
                 utama += 1
                 if tanpa_balasan or not total_balasan:
@@ -977,8 +1317,18 @@ def ambil_komentar(key, vid, batas, urutan, max_balasan):
                 print(f"  ! Komentar video {vid}: {status} ({e.reason}); dicatat dan tidak "
                       "dicoba ulang di run berikutnya")
             return daftar, True, status
+        if cp and halaman_ke == 0 and e.reason not in ERROR_SEMENTARA:
+            # Token halaman di checkpoint kemungkinan sudah tidak berlaku: mulai dari awal
+            print(f"  ! Checkpoint komentar video {vid} tidak bisa dilanjutkan ({e}); "
+                  "diambil dari awal")
+            progres.hapus(vid, opsi)
+            return ambil_komentar(key, vid, batas, urutan, max_balasan, progres, opsi)
+        simpan_checkpoint()
         print(f"! Komentar gagal untuk video {vid}: {e}")
         return daftar, False, "Belum Diambil"
+    except (QuotaHabis, Dihentikan, KeyboardInterrupt, KonfigurasiSalah):
+        simpan_checkpoint()
+        raise
     return daftar, lengkap, "Diambil" if daftar else "Kosong"
 
 
@@ -1011,30 +1361,25 @@ def ambil_semua_komentar(a, st, video):
     """Langkah 4: komentar (1 unit per 100 komentar) dan balasannya.
 
     Komentar yang sudah lengkap diambil disimpan per video di cache, jadi tidak diambil
-    ulang di run berikutnya. Mengembalikan (komentar, status): vid -> baris, dan
-    vid -> (status komentar, waktu scrape komentar).
+    ulang di run berikutnya; video yang terhenti di tengah dilanjutkan dari checkpoint.
+    Hasil diisi langsung ke st.komentar (vid -> baris) dan st.status_komentar
+    (vid -> (status, waktu scrape komentar)), juga oleh worker (--workers), supaya yang
+    sudah terambil tetap tersimpan walau program dihentikan.
     """
-    komentar, status = {}, {}
+    komentar, status = st.komentar, st.status_komentar
     if a.max_komentar == 0:
-        return komentar, {vid: ("Tidak Diminta", None) for vid in video}
+        status.update({vid: ("Tidak Diminta", None) for vid in video})
+        return
     if not video:
-        return komentar, status
+        return
     batas = None if a.max_komentar < 0 else a.max_komentar
     max_balasan = None if a.max_balasan < 0 else a.max_balasan
     opsi = opsi_komentar(a)
     cache_komentar = baca_cache_komentar(a.cache_komentar)
+    progres = ProgresKomentar(a.cache_progres)
 
-    # Perkiraan kuota untuk video yang belum di cache (komentarCount sudah termasuk balasan)
-    perlu = [(vid, int(v["statistics"]["commentCount"])) for vid, v in video.items()
-             if (vid, opsi) not in cache_komentar
-             and v.get("statistics", {}).get("commentCount") not in (None, "0")]
-    perkiraan = sum(math.ceil(min(n, batas or n) / 100) for _, n in perlu)
-    if perlu:
-        print(f"Komentar: {len(perlu)} video perlu diambil, perkiraan ~{ribuan(perkiraan)} "
-              "unit kuota atau lebih (tiap komentar dengan > 5 balasan butuh +1 unit)")
-
-    dari_cache, dilewati, gagal = 0, 0, []
-    for n, (vid, v) in enumerate(video.items(), 1):
+    dari_cache, dilewati, antre = 0, 0, []
+    for vid, v in video.items():
         tersimpan = cache_komentar.get((vid, opsi))
         if tersimpan is not None:
             komentar[vid] = tersimpan["komentar"]
@@ -1048,40 +1393,67 @@ def ambil_semua_komentar(a, st, video):
             status[vid] = ("Dinonaktifkan" if jumlah is None else "Kosong", st.waktu)
             dilewati += 1
             continue
-        if st.quota_habis:
-            gagal.append(vid)
-            continue
-        if batas is None and int(jumlah) >= AMBANG_KOMENTAR_BESAR:
-            print(f"! Video {vid} punya {ribuan(int(jumlah))} komentar (>= ~"
-                  f"{ribuan(math.ceil(int(jumlah) / 100))} unit kuota). Kalau kuota habis di "
-                  "tengah video, komentar video ini dibuang; pertimbangkan --max-komentar "
-                  "dan/atau --max-balasan.")
+        antre.append(vid)
+
+    # Perkiraan kuota untuk video yang belum di cache (commentCount sudah termasuk balasan)
+    if antre:
+        perkiraan = 0
+        for vid in antre:
+            n = int(video[vid]["statistics"]["commentCount"])
+            cp = progres.ambil(vid, opsi)
+            sisa = max(min(n, batas or n) - (cp["utama"] if cp else 0), 1)
+            perkiraan += math.ceil(sisa / 100)
+        lanjut = sum(1 for vid in antre if progres.ambil(vid, opsi))
+        print(f"Komentar: {len(antre)} video perlu diambil"
+              f"{f' ({lanjut} lanjut dari checkpoint)' if lanjut else ''}, perkiraan "
+              f"~{ribuan(perkiraan)} unit kuota atau lebih (tiap komentar dengan > 5 balasan "
+              "butuh +1 unit)")
+
+    def proses(vid):
+        """Ambil komentar satu video. Mengembalikan teks hasil, atau None kalau belum."""
+        if st.quota_habis or HENTIKAN.is_set():
+            return None
+        jumlah = int(video[vid]["statistics"]["commentCount"])
+        if batas is None and jumlah >= AMBANG_KOMENTAR_BESAR:
+            print(f"! Video {vid} punya {ribuan(jumlah)} komentar (>= ~"
+                  f"{ribuan(math.ceil(jumlah / 100))} unit kuota). Kalau kuota habis di tengah "
+                  "video, progresnya disimpan dan dilanjutkan di run berikutnya; batasi dengan "
+                  "--max-komentar / --max-balasan kalau kuota terbatas.")
         try:
             baris, lengkap, st_komentar = ambil_komentar(
-                st.keys, vid, batas, a.urutan_komentar, max_balasan)
+                st.keys, vid, batas, a.urutan_komentar, max_balasan, progres, opsi)
         except QuotaHabis as e:
             st.quota_habis = True
-            print(f"! {alasan_berhenti(e)} saat mengambil komentar. Komentar video "
-                  f"{vid} yang baru terambil sebagian dibuang.")
-            gagal.append(vid)
-            continue
+            cp = progres.ambil(vid, opsi)
+            print(f"! {alasan_berhenti(e)} saat mengambil komentar video {vid}; "
+                  + (f"progres {cp['utama']} komentar disimpan dan dilanjutkan di run "
+                     "berikutnya." if cp else "dilanjutkan di run berikutnya."))
+            return None
+        except Dihentikan:
+            return None
         if not lengkap:
             # Tidak dipakai supaya komentar yang terpotong tidak terlihat lengkap
-            gagal.append(vid)
-            continue
+            return None
         waktu = sekarang_utc()
         komentar[vid] = baris
         status[vid] = (st_komentar, waktu)
         tambah_jsonl(a.cache_komentar, {"video": vid, "opsi": opsi, "komentar": baris,
                                         "status": st_komentar, "diambil": waktu})
-        print(f"komentar {n}/{len(video)}: {vid} -> {len(baris)} baris ({st_komentar})")
-    print(f"Komentar: {dari_cache} video dari cache, {len(komentar) - dari_cache} video baru "
-          f"diambil, {dilewati} video dilewati (0 komentar/dinonaktifkan), "
-          f"{len(gagal)} video belum")
+        progres.hapus(vid, opsi)
+        return f"{len(baris)} baris ({st_komentar})"
+
+    baru, gagal = 0, []
+    for n, (vid, hasil) in enumerate(peta_paralel(proses, antre, a.workers), 1):
+        if hasil is None:
+            gagal.append(vid)
+        else:
+            baru += 1
+            print(f"komentar {n}/{len(antre)}: {vid} -> {hasil}")
+    print(f"Komentar: {dari_cache} video dari cache, {baru} video baru diambil, {dilewati} "
+          f"video dilewati (0 komentar/dinonaktifkan), {len(gagal)} video belum")
     if gagal:
         st.belum_lengkap.append(f"komentar {len(gagal)} video belum diambil "
                                 f"({', '.join(gagal[:5])}{', ...' if len(gagal) > 5 else ''})")
-    return komentar, status
 
 
 # ---------------------------------------------------------------------------
@@ -1123,12 +1495,14 @@ def ambil_transkrip(vid, bahasa):
 
 
 def ambil_semua_transkrip(a, st, video):
-    """Langkah 4b: transkrip semua video terpilih (disimpan di cache per video)."""
+    """Langkah 4b: transkrip semua video terpilih (cache per video), diisi ke st.transkrip."""
     kunci_bahasa = ",".join(a.bahasa_transkrip)
     cache = {d["video"]: d for d in baca_jsonl(a.cache_transkrip)
              if "video" in d and d.get("bahasa_diminta") == kunci_bahasa}
-    hasil, gagal, diblokir = {}, [], False
+    hasil, gagal, diblokir = st.transkrip, [], False
     for n, vid in enumerate(video, 1):
+        if HENTIKAN.is_set():
+            break
         if vid in cache:
             hasil[vid] = cache[vid]
             continue
@@ -1151,7 +1525,6 @@ def ambil_semua_transkrip(a, st, video):
         time.sleep(0.5)  # pelan-pelan supaya tidak diblokir YouTube
     if gagal:
         st.belum_lengkap.append(f"transkrip {len(gagal)} video belum diambil")
-    return hasil
 
 
 # ---------------------------------------------------------------------------
@@ -1163,12 +1536,14 @@ def susun_baris(a, st, wisata, video, nama_kategori, channel, komentar, status_k
     """Langkah 5: susun baris sheet Video (dict per kolom), Komentar, dan Transkrip."""
     baris_video, baris_komentar, baris_transkrip = [], [], []
     for w in wisata:
-        awal = {"No": w["no"], "Nama Wisata": w["nama"], "Kab/Kota": w["lokasi"],
-                "Kategori": w["kategori"], "Kata Kunci": w["q"]}
+        awal = {"No": w["no"], "Kelompok": w["nama"],
+                "Jenis Sumber": JENIS_SUMBER.get(w.get("jenis", "cari")),
+                "Kab/Kota": w["lokasi"], "Kategori": w["kategori"], "Kata Kunci": w["q"]}
         ids = w["video_ids"]
         if not ids:
             if ids is None:
-                status = "Belum Dicari"
+                # hasil_cari ada tapi belum dipilih: program dihentikan sebelum langkah 2
+                status = "Belum Dicari" if w["hasil_cari"] is None else "Belum Diproses"
             elif not w["hasil_cari"]:
                 status = "Tidak Ditemukan"
             else:
@@ -1423,10 +1798,13 @@ def cetak_kuota(pool):
 
 def perkiraan_kuota(a, wisata):
     """--dry-run: perkiraan kebutuhan kuota dari cache yang ada, tanpa memanggil API."""
-    belum_cari = sum(1 for w in wisata if w["hasil_cari"] is None)
+    cari = [w for w in wisata if w.get("jenis", "cari") == "cari"]
+    belum_cari = sum(1 for w in cari if w["hasil_cari"] is None)
+    ch_belum = sum(1 for w in wisata if w.get("jenis") == "channel" and w["hasil_cari"] is None)
+    unit_daftar_ch = ch_belum * (1 + math.ceil((a.max_video + CADANGAN_PENCARIAN) / 50))
     pilih_video(wisata, a.max_video, {}, set(), lambda v: None)
     ids = [v for w in wisata for v in (w["video_ids"] or [])]
-    n_video = len(ids) + belum_cari * a.max_video
+    n_video = len(ids) + (belum_cari + ch_belum) * a.max_video
     unit_detail = math.ceil(n_video / 50) + (1 if n_video else 0)
     unit_channel = math.ceil(n_video / 50)
     unit_komentar = 0
@@ -1434,11 +1812,15 @@ def perkiraan_kuota(a, wisata):
         opsi = opsi_komentar(a)
         cache_komentar = baca_cache_komentar(a.cache_komentar)
         unit_komentar = (sum(1 for v in ids if (v, opsi) not in cache_komentar)
-                         + belum_cari * a.max_video)
-    total = belum_cari * 100 + unit_detail + unit_channel + unit_komentar
+                         + (belum_cari + ch_belum) * a.max_video)
+    total = belum_cari * 100 + unit_daftar_ch + unit_detail + unit_channel + unit_komentar
     print("\nPerkiraan kebutuhan kuota (dry run, tidak ada API yang dipanggil):")
-    print(f"  Pencarian    : {belum_cari} tempat x 100 = {ribuan(belum_cari * 100)} unit "
-          f"({len(wisata) - belum_cari} tempat sudah ada di cache)")
+    if cari:
+        print(f"  Pencarian    : {belum_cari} kata kunci x 100 = {ribuan(belum_cari * 100)} "
+              f"unit ({len(cari) - belum_cari} sudah ada di cache)")
+    if ch_belum:
+        print(f"  Daftar video channel: ~{unit_daftar_ch} unit ({ch_belum} channel belum di "
+              "cache; 1 unit + 1 unit per 50 video)")
     print(f"  Detail video : ~{unit_detail} unit (1 unit per 50 video + kategori; bisa "
           "bertambah sedikit untuk mengganti video yang tersaring/terhapus)")
     print(f"  Data channel : maks. ~{unit_channel} unit")
@@ -1449,6 +1831,10 @@ def perkiraan_kuota(a, wisata):
     if a.ambil_transkrip:
         print("  Transkrip    : 0 unit (tidak memakai YouTube Data API)")
     print(f"  Total        : ~{ribuan(total)} unit (minimal); {KET_JATAH}")
+    if a.batas_kuota:
+        print(f"  Batas run ini: {ribuan(a.batas_kuota)} unit (--batas-kuota)"
+              + ("; run akan berhenti rapi di batas itu dan dilanjutkan di run berikutnya"
+                 if total > a.batas_kuota else ""))
     if a.max_komentar < 0:
         print("  Catatan: --max-komentar -1 mengambil SEMUA komentar; satu video viral bisa "
               "menghabiskan ribuan unit. Batasi dengan --max-komentar / --max-balasan.")
@@ -1490,6 +1876,15 @@ def baca_argumen():
     p.add_argument("--kata-kunci", action="extend", nargs="+", metavar="TEKS",
                    help='ketik kata kunci langsung (dipakai apa adanya, --input diabaikan), '
                         'mis. --kata-kunci "Pantai Anyer" "Curug Lalay"')
+    p.add_argument("--video", action="extend", nargs="+", metavar="URL_ATAU_ID",
+                   help="ambil video tertentu tanpa pencarian (0 unit untuk mencari; "
+                        "--input diabaikan). Bisa URL, ID video, atau file .txt/.csv berisi "
+                        "daftar URL/ID")
+    p.add_argument("--channel", action="extend", nargs="+", metavar="CHANNEL",
+                   help="ambil --max-video video terbaru dari channel: handle (dengan atau "
+                        "tanpa @; di PowerShell tulis '@nama' dengan tanda kutip), ID UC..., "
+                        "URL channel, atau file .txt. 1 unit + 1 unit per 50 video, jauh lebih "
+                        "hemat daripada pencarian")
     p.add_argument("--output", default="hasil_youtube.xlsx",
                    help="nama file hasil; ekstensinya menentukan format kalau --format "
                         "tidak diisi")
@@ -1499,6 +1894,12 @@ def baca_argumen():
                         "Default: dari ekstensi --output, atau xlsx")
     p.add_argument("--dry-run", action="store_true",
                    help="hanya hitung perkiraan kebutuhan kuota, tanpa memanggil API")
+    p.add_argument("--batas-kuota", type=int, default=0, metavar="UNIT",
+                   help="berhenti rapi sebelum pemakaian kuota run ini melewati sekian unit, "
+                        "mis. --batas-kuota 5000 (default: tanpa batas)")
+    p.add_argument("--workers", type=int, default=1,
+                   help="jumlah request paralel untuk komentar dan cek Shorts (default 1; "
+                        "3-5 biasanya 3-4x lebih cepat)")
 
     g = p.add_argument_group("pencarian video")
     g.add_argument("--wilayah", default="",
@@ -1548,11 +1949,19 @@ def baca_argumen():
         sys.exit("API key belum diisi. Tulis YOUTUBE_API_KEY=... (atau YOUTUBE_API_KEY_1=..., "
                  "YOUTUBE_API_KEY_2=... / YOUTUBE_API_KEYS=k1,k2) di file .env, atau pakai "
                  "--api-key.")
-    if not a.kata_kunci and not os.path.exists(a.input):
+    a.pakai_input = not (a.kata_kunci or a.video or a.channel)
+    if a.pakai_input and not os.path.exists(a.input):
         sys.exit(f"File input tidak ditemukan: {a.input}")
     a.format = baca_format(a.format, a.output)
-    if not 1 <= a.max_video <= HASIL_PENCARIAN:
-        sys.exit(f"--max-video harus antara 1 dan {HASIL_PENCARIAN}.")
+    if a.max_video < 1:
+        sys.exit("--max-video minimal 1.")
+    if (a.pakai_input or a.kata_kunci) and a.max_video > HASIL_PENCARIAN:
+        sys.exit(f"--max-video maksimal {HASIL_PENCARIAN} untuk pencarian kata kunci "
+                 "(batas search.list); untuk --channel boleh lebih.")
+    if not 1 <= a.workers <= 16:
+        sys.exit("--workers harus antara 1 dan 16.")
+    if a.batas_kuota < 0:
+        sys.exit("--batas-kuota minimal 0 (0 = tanpa batas).")
     if a.min_durasi < 0 or a.max_komentar < -1 or a.max_balasan < -1:
         sys.exit("--min-durasi minimal 0; --max-komentar dan --max-balasan minimal -1.")
     if a.setelah_tanggal:
@@ -1570,6 +1979,8 @@ def baca_argumen():
             sys.exit("Opsi --ambil-transkrip butuh paket tambahan: "
                      "pip install youtube-transcript-api")
     a.cache_shorts = os.path.join(os.path.dirname(a.cache), "cache_shorts.json")
+    a.cache_progres = os.path.join(os.path.dirname(a.cache_komentar),
+                                   "cache_komentar_progres.json")
     return a
 
 
@@ -1580,39 +1991,74 @@ def main():
         except (AttributeError, ValueError):
             pass
     muat_env(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"), ".env")
+    HENTIKAN.clear()
     a = baca_argumen()
     st = SimpleNamespace(
-        keys=PengelolaKey(a.api_keys), quota_habis=False, belum_lengkap=[], waktu=sekarang_utc())
+        keys=PengelolaKey(a.api_keys, a.batas_kuota), quota_habis=False, belum_lengkap=[],
+        waktu=sekarang_utc(), detail={}, dicek=set(), nama_kategori={}, dilewati=Counter(),
+        channel={}, komentar={}, status_komentar={}, transkrip={})
     if st.keys.banyak:
         print(f"Menggunakan {len(st.keys.keys)} API key. Catatan: kuota dihitung per proyek "
               "Google Cloud, jadi key dari proyek yang sama berbagi jatah yang sama.")
 
-    if a.kata_kunci:
-        wisata, sumber = dari_kata_kunci(a.kata_kunci), "--kata-kunci"
-    else:
+    # Kelompok yang diproses: kata kunci (dicari), channel (video terbaru), video langsung
+    if a.pakai_input:
         wisata, sumber = baca_wisata(a.input), a.input
+    else:
+        wisata = (dari_kata_kunci(a.kata_kunci or []) + dari_channel(a.channel or [])
+                  + dari_video(a.video or []))
+        sumber = ", ".join(f"--{n}" for n, v in (("kata-kunci", a.kata_kunci),
+                                                 ("channel", a.channel), ("video", a.video))
+                           if v)
     if not wisata:
-        sys.exit(f"Tidak ada tempat wisata/kata kunci yang bisa dibaca dari {sumber}.")
-    print(f"{len(wisata)} tempat wisata/kata kunci dibaca dari {sumber}")
+        sys.exit(f"Tidak ada tempat wisata/kata kunci/video yang bisa dibaca dari {sumber}.")
+    for w in wisata:
+        jenis = w.setdefault("jenis", "cari")
+        w["q"] = kata_kunci(w, a.wilayah) if jenis == "cari" else w["kata_kunci"]
+        w.update(hasil_cari=None, video_ids=None, dilewati=[])
+    print(f"{len(wisata)} tempat wisata/kata kunci/kelompok dibaca dari {sumber}")
     cache = baca_json(a.cache, "cache pencarian")
 
+    dihentikan = False
     try:
         cari_video(a, st, wisata, cache)
         if a.dry_run:
             perkiraan_kuota(a, wisata)
             return
-        belum_dicari = sum(1 for w in wisata if w["hasil_cari"] is None)
-        if belum_dicari:
-            st.belum_lengkap.append(f"{belum_dicari} tempat wisata belum dicari")
-
-        video, nama_kategori, dilewati = ambil_detail_video(a, st, wisata)
-        channel = ambil_channel(a, st, video)
-        komentar, status_komentar = ambil_semua_komentar(a, st, video)
-        transkrip = ambil_semua_transkrip(a, st, video) if a.ambil_transkrip and video else {}
+        ambil_detail_video(a, st, wisata)
+        video = video_terpilih(wisata, st.detail)
+        ambil_channel(a, st, video)
+        ambil_semua_komentar(a, st, video)
+        if a.ambil_transkrip and video:
+            ambil_semua_transkrip(a, st, video)
     except KonfigurasiSalah as e:
+        HENTIKAN.set()
         cetak_kuota(st.keys)
         sys.exit(f"\nBERHENTI: {e}\nHasil pencarian dan komentar yang sudah diambil tetap "
                  "tersimpan di cache; jalankan lagi setelah masalahnya diperbaiki.")
+    except KeyboardInterrupt:
+        HENTIKAN.set()
+        if a.dry_run:
+            sys.exit("\nDihentikan.")
+        dihentikan = True
+        print("\n! Dihentikan (Ctrl+C). Menyimpan yang sudah terambil... "
+              "(tekan Ctrl+C sekali lagi untuk keluar tanpa menyimpan)")
+        st.belum_lengkap.append("dihentikan dengan Ctrl+C")
+
+    belum_dicari = sum(1 for w in wisata if w["hasil_cari"] is None)
+    if belum_dicari:
+        st.belum_lengkap.insert(0, f"{belum_dicari} tempat wisata/kelompok belum dicari")
+    video = video_terpilih(wisata, st.detail)
+    tanpa_detail = sum(1 for w in wisata for v in (w["video_ids"] or []) if v not in st.detail
+                       and v not in st.dicek)
+    if tanpa_detail:
+        st.belum_lengkap.append(f"detail {tanpa_detail} video belum diambil")
+    if dihentikan and a.max_komentar != 0:
+        sisa = sum(1 for v in video if v not in st.status_komentar)
+        if sisa:
+            st.belum_lengkap.append(f"komentar {sisa} video belum diambil")
+    dilewati, nama_kategori, channel = st.dilewati, st.nama_kategori, st.channel
+    komentar, status_komentar, transkrip = st.komentar, st.status_komentar, st.transkrip
 
     baris_video, baris_komentar, baris_transkrip = susun_baris(
         a, st, wisata, video, nama_kategori, channel, komentar, status_komentar, transkrip)
@@ -1649,4 +2095,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:  # Ctrl+C kedua (saat menyimpan) atau sebelum scraping dimulai
+        HENTIKAN.set()
+        sys.exit("\nDihentikan. Cache tetap aman; jalankan lagi perintah yang sama untuk "
+                 "melanjutkan.")
