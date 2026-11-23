@@ -139,9 +139,16 @@ sudah diketahui, ambil langsung:
 python scrape.py --video https://youtu.be/AAAAAAAAAAA "https://www.youtube.com/watch?v=BBBBBBBBBBB"
 python scrape.py --video daftar_video.txt
 
-# Video terbaru dari channel: @handle, ID UC..., atau URL channel
-python scrape.py --channel @namachannel https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx --max-video 20
+# Video terbaru dari channel: handle (dengan/tanpa @), ID UC..., atau URL channel
+python scrape.py --channel namachannel https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx --max-video 20
 ```
+
+> **PowerShell:** `@nama` tanpa tanda kutip dibaca PowerShell sebagai *splatting*
+> dan hilang sebelum sampai ke script (muncul error `argument --channel: expected
+> at least one argument`). Tulis handle tanpa `@` (`--channel namachannel`), pakai
+> tanda kutip (`--channel '@namachannel'`), atau pakai URL
+> (`--channel https://www.youtube.com/@namachannel`). Ketiganya memakai cache yang
+> sama.
 
 | Mode | Biaya untuk mendapatkan daftar video | Di kolom "Nama Wisata" |
 |------|--------------------------------------|------------------------|
@@ -158,6 +165,8 @@ python scrape.py --channel @namachannel https://www.youtube.com/channel/UCxxxxxx
 - Daftar video channel disimpan di cache seperti hasil pencarian, supaya run
   lanjutan memakai daftar yang sama walaupun channel mengunggah video baru.
   Hapus entri `[channel] ...` di `cache/cache_pencarian.json` untuk memperbaruinya.
+  Handle tidak membedakan huruf besar/kecil, jadi `@Nama`, `nama`, dan URL
+  `youtube.com/@nama` memakai entri cache yang sama.
 - `--video`, `--channel`, dan `--kata-kunci` bisa digabung dalam satu perintah;
   `--input` diabaikan kalau salah satunya dipakai. Video yang muncul di lebih dari
   satu kelompok hanya dipakai di kelompok pertama (urutan: kata kunci, channel,
@@ -212,7 +221,7 @@ Daftar lengkap opsi: `python scrape.py --help`.
 | `--input` | `Data Nama Wisata.xlsx` | Daftar wisata/kata kunci: `.xlsx`, `.csv`, `.tsv`, atau `.txt` |
 | `--kata-kunci` | – | Ketik kata kunci langsung; `--input` diabaikan |
 | `--video` | – | Ambil video tertentu tanpa pencarian (URL, ID, atau file daftar) |
-| `--channel` | – | Ambil video terbaru dari channel (@handle, ID UC..., URL, atau file daftar) |
+| `--channel` | – | Ambil video terbaru dari channel (handle dengan/tanpa @, ID UC..., URL, atau file daftar) |
 | `--output` | `hasil_youtube.xlsx` | Nama file hasil (ekstensinya menentukan format kalau `--format` tidak diisi) |
 | `--format` | `xlsx` | `xlsx`, `csv`, `tsv`, `json`, `jsonl`, atau beberapa dipisah koma (`xlsx,csv`); juga `keduanya` (= `xlsx,csv`) dan `semua` |
 | `--dry-run` | – | Hanya hitung perkiraan kuota, tanpa memanggil API |
@@ -393,7 +402,8 @@ kombinasi opsi.
 | `Kuota harian habis` | Tunggu reset kuota, lalu jalankan perintah yang sama |
 | `Batas kuota run ini tercapai` | `--batas-kuota` tercapai. Jalankan lagi (dengan batas yang sama atau lebih besar) untuk melanjutkan |
 | `Judul kolom nama tidak dikenali` | Beri kolom nama tempat judul yang memuat kata "Nama", atau susun kolom sesuai posisi A–D |
-| `Channel '...' tidak ditemukan` | Periksa @handle atau ID channel. URL lama `youtube.com/c/...` tidak didukung; pakai @handle |
+| `Channel '...' tidak ditemukan` | Periksa handle atau ID channel. URL lama `youtube.com/c/...` tidak didukung; pakai handle |
+| `argument --channel: expected at least one argument` | PowerShell membuang `@nama` tanpa tanda kutip. Tulis tanpa `@` atau dengan tanda kutip: `--channel '@nama'` |
 | `File cache ... rusak` | Perbaiki file itu, atau hapus/ganti namanya untuk mulai dari awal |
 | `YouTube memblokir permintaan transkrip` | YouTube membatasi IP Anda. Coba lagi nanti; transkrip yang sudah diambil tetap tersimpan |
 

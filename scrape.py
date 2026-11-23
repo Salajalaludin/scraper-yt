@@ -142,6 +142,9 @@ POLA_CHANNEL = [
     (re.compile(r"^(@[\w.\-]+)$"), "forHandle"),
     (re.compile(r"youtube\.com/(@[\w.\-]+)"), "forHandle"),
     (re.compile(r"youtube\.com/user/([\w.\-]+)"), "forUsername"),
+    # Handle tanpa "@": di PowerShell, @nama tanpa tanda kutip dibaca sebagai splatting
+    # dan hilang sebelum sampai ke Python, jadi nama polos juga diterima.
+    (re.compile(r"^([A-Za-z0-9][\w.\-]{2,29})$"), "forHandle"),
 ]
 
 # Format output. xlsx dan json: satu file berisi semua sheet; lainnya: satu file per sheet.
@@ -741,11 +744,14 @@ def ambil_video_id(teks):
 
 
 def jenis_channel(teks):
-    """Channel -> (parameter channels.list, nilai): ID UC..., @handle, atau URL channel."""
+    """Channel -> (parameter channels.list, nilai): ID UC..., @handle/handle, atau URL."""
     for pola, param in POLA_CHANNEL:
         m = pola.search(teks)
         if m:
-            return param, m.group(1)
+            nilai = m.group(1)
+            if param == "forHandle" and not nilai.startswith("@"):
+                nilai = "@" + nilai
+            return param, nilai
     return None
 
 
@@ -769,8 +775,11 @@ def dari_channel(nilai_nilai):
     """--channel -> satu kelompok per channel (video terbaru dari playlist uploads)."""
     hasil = []
     for t in dict.fromkeys(token_dari(nilai_nilai)):
+        if os.path.splitext(t)[1].lower() in (".txt", ".csv", ".tsv"):
+            print(f"! File '{t}' tidak ditemukan; dilewati")
+            continue
         if not jenis_channel(t):
-            print(f"! '{t}' tidak dikenali sebagai channel (pakai @handle, ID UC..., atau URL "
+            print(f"! '{t}' tidak dikenali sebagai channel (pakai handle, ID UC..., atau URL "
                   "youtube.com/@handle / youtube.com/channel/UC...); dilewati")
             continue
         hasil.append({"no": len(hasil) + 1, "nama": t, "lokasi": "", "kategori": "Channel",
@@ -863,7 +872,9 @@ def entri_cache(cache, kunci_q, perlu):
 
 
 def kunci_channel(ref):
-    return f"[channel] {ref}"
+    """Kunci cache channel. Dinormalkan supaya @X, X, dan youtube.com/@X berbagi cache."""
+    param, nilai = jenis_channel(ref)
+    return f"[channel] {param}={nilai if param == 'id' else nilai.lower()}"
 
 
 def ambil_upload_channel(st, ref, perlu):
@@ -1865,9 +1876,10 @@ def baca_argumen():
                         "--input diabaikan). Bisa URL, ID video, atau file .txt/.csv berisi "
                         "daftar URL/ID")
     p.add_argument("--channel", action="extend", nargs="+", metavar="CHANNEL",
-                   help="ambil --max-video video terbaru dari channel (@handle, ID UC..., atau "
-                        "URL channel; bisa juga file .txt). 1 unit + 1 unit per 50 video, "
-                        "jauh lebih hemat daripada pencarian")
+                   help="ambil --max-video video terbaru dari channel: handle (dengan atau "
+                        "tanpa @; di PowerShell tulis '@nama' dengan tanda kutip), ID UC..., "
+                        "URL channel, atau file .txt. 1 unit + 1 unit per 50 video, jauh lebih "
+                        "hemat daripada pencarian")
     p.add_argument("--output", default="hasil_youtube.xlsx",
                    help="nama file hasil; ekstensinya menentukan format kalau --format "
                         "tidak diisi")
