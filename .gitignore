@@ -1,0 +1,183 @@
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+
+*.pem
+*.key
+*.p12
+*.pfx
+credentials*.json
+client_secret*.json
+service-account*.json
+secrets.*
+
+# =============================================================================
+# Cache, Hasil Scraping & Data Lokal (Scraper YouTube)
+# =============================================================================
+cache/
+*.tmp
+~$*.xlsx
+~$*.xls
+
+# File output & dataset lokal
+hasil_youtube*.xlsx
+hasil_youtube*.csv
+*_belum_lengkap.xlsx
+*_belum_lengkap*.csv
+*.xlsx
+*.xls
+*.csv
+*.tsv
+*.parquet
+*.jsonl
+*.db
+*.sqlite
+*.sqlite3
+
+data/raw/
+data/private/
+data/output/
+output/
+artifacts/private/
+logs/
+*.log
+
+# =============================================================================
+# Python
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual environment
+.venv/
+venv/
+env/
+ENV/
+.conda/
+
+# Build, packaging, test & cache linter
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+.ipynb_checkpoints/
+
+# =============================================================================
+# AI Assistants, Agents, Skills & MCP Tools
+# =============================================================================
+# File instruksi / konteks agen AI
+AGENTS.md
+AGENTS.override.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+CODEX.md
+COPILOT.md
+CURSOR.md
+.cursorrules
+.cursorignore
+.cursorindexingignore
+.windsurfrules
+.clinerules
+.roorules
+.kilocoderules
+.roomodes
+.aider*
+
+# Folder agen AI, IDE AI & installer skill
+.agent/
+.agents/
+.claude/
+.codex/
+.gemini/
+.antigravity/
+.cursor/
+.windsurf/
+.kiro/
+.cline/
+.roo/
+.kilocode/
+.continue/
+.opencode/
+.trae/
+.augment/
+.amazonq/
+.cody/
+.tabnine/
+.sourcegraph/
+.ai/
+.llm/
+.skills/
+skills/
+
+# Konfigurasi AI di dalam .github/
+.github/copilot-instructions.md
+.github/instructions/
+.github/prompts/
+.github/agents/
+.github/skills/
+
+# Skill & MCP spesifik (Impeccable, Hallmark, Serena, Superpowers, dll.)
+.impeccable/
+.impeccable.*
+impeccable/
+IMPECCABLE.md
+.hallmark/
+.hallmark.*
+hallmark/
+HALLMARK.md
+.serena/
+serena/
+.superpowers/
+docs/superpowers/
+.ponytail/
+.code-graph/
+.codegraph/
+.code-index/
+.repomap*
+.mcp/
+.mcp-servers/
+.mcp.json
+mcp.json
+
+# Artefak desain / preview dari skill UI AI (Impeccable / Hallmark)
+DESIGN.md
+PRODUCT.md
+design.md
+*.preview.html
+*.preview.tsx
+
+# =============================================================================
+# Editor / IDE & Sistem Operasi
+# =============================================================================
+.vscode/
+.idea/
+*.swp
+*.swo
+*.bak
+*~
+
+# Windows
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+
+# macOS & Linux
+.DS_Store
+._*
+.directory
