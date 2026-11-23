@@ -126,7 +126,7 @@ python scrape.py --kata-kunci "Pantai Anyer" "Curug Lalay"
 ```
 
 Kata kunci dari file `.txt` dan `--kata-kunci` dipakai apa adanya (`--wilayah`
-tidak ditambahkan) dan sekaligus menjadi isi kolom "Nama Wisata" di hasil.
+tidak ditambahkan) dan sekaligus menjadi isi kolom "Kelompok" di hasil.
 Kata kunci yang sama hanya dicari sekali.
 
 ### Tanpa pencarian: `--video` dan `--channel`
@@ -150,11 +150,11 @@ python scrape.py --channel namachannel https://www.youtube.com/channel/UCxxxxxxx
 > (`--channel https://www.youtube.com/@namachannel`). Ketiganya memakai cache yang
 > sama.
 
-| Mode | Biaya untuk mendapatkan daftar video | Di kolom "Nama Wisata" |
-|------|--------------------------------------|------------------------|
-| `--video` | 0 unit (semua video yang diminta diambil) | `Video langsung` |
-| `--channel` | 1 unit + 1 unit per 50 video | nama channel |
-| kata kunci | 100 unit per kata kunci | nama tempat / kata kunci |
+| Mode | Biaya untuk mendapatkan daftar video | Kolom "Kelompok" | Kolom "Jenis Sumber" |
+|------|--------------------------------------|------------------|----------------------|
+| `--video` | 0 unit (semua video yang diminta diambil) | `Video langsung` | `Video` |
+| `--channel` | 1 unit + 1 unit per 50 video | nama channel | `Channel` |
+| kata kunci / file input | 100 unit per kata kunci | nama tempat / kata kunci | `Pencarian` |
 
 - File untuk `--video` / `--channel` boleh berupa `.txt` atau `.csv`; setiap
   URL/ID dipisah baris baru, spasi, koma, atau titik koma. Entri yang tidak
@@ -269,9 +269,22 @@ tertimpa.
 Kalau file hasil sedang dibuka di Excel, hasil disimpan dengan nama bertanggal,
 misalnya `hasil_youtube_20261123_101500.xlsx`.
 
-Sheet `Video` berisi satu baris per video, ditambah satu baris untuk tempat
+Sheet `Video` berisi satu baris per video, ditambah satu baris untuk kelompok
 yang tidak mendapat video. Sheet `Komentar` berisi satu baris per komentar
 (`Jenis` = `Komentar`) atau balasan (`Jenis` = `Balasan`).
+
+Setiap baris diawali kolom kelompok, yang sama untuk semua mode:
+
+| Kolom | Isi |
+|-------|-----|
+| `Kelompok` | Nama tempat wisata / kata kunci, nama channel, atau `Video langsung` (juga ada di sheet `Komentar` dan `Transkrip`) |
+| `Jenis Sumber` | `Pencarian` (kata kunci atau file input), `Channel`, atau `Video` |
+| `Kab/Kota`, `Kategori` | Dari file input; kosong untuk `--kata-kunci`, `--channel`, dan `--video` |
+| `Kata Kunci` | Teks yang dicari, atau channel yang ditulis di `--channel` |
+
+> Versi sebelumnya menamai kolom `Kelompok` sebagai `Nama Wisata` dan belum punya
+> kolom `Jenis Sumber`. Script analisis yang membaca kolom berdasarkan nama atau
+> posisi perlu disesuaikan.
 
 Kolom **Status** di sheet `Video`:
 

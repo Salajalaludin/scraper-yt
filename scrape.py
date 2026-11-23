@@ -151,8 +151,11 @@ POLA_CHANNEL = [
 FORMAT_OUTPUT = ("xlsx", "csv", "tsv", "json", "jsonl")
 FORMAT_SATU_FILE = {"xlsx", "json"}
 
-KOLOM_WISATA = ["No", "Nama Wisata", "Kab/Kota", "Kategori", "Kata Kunci"]
-KOLOM_VIDEO = KOLOM_WISATA + [
+# "Kelompok" = tempat wisata / kata kunci / nama channel / "Video langsung";
+# "Jenis Sumber" = asal kelompok itu (lihat JENIS_SUMBER).
+KOLOM_KELOMPOK = ["No", "Kelompok", "Jenis Sumber", "Kab/Kota", "Kategori", "Kata Kunci"]
+JENIS_SUMBER = {"cari": "Pencarian", "channel": "Channel", "video": "Video"}
+KOLOM_VIDEO = KOLOM_KELOMPOK + [
     "Status", "Urutan", "Video ID", "URL", "Judul", "Nama Channel", "Tanggal Upload (UTC)",
     "Jumlah Views", "Jumlah Like", "Jumlah Komentar", "Status Komentar",
     "Komentar Terambil", "Balasan Terambil", "Jumlah Subscriber",
@@ -164,15 +167,16 @@ KOLOM_VIDEO = KOLOM_WISATA + [
     "Tanggal Scrape (UTC)", "Tanggal Scrape Komentar (UTC)",
 ]
 KOLOM_KOMENTAR = [
-    "No", "Nama Wisata", "Video ID", "Judul Video", "Jenis", "ID Komentar",
+    "No", "Kelompok", "Video ID", "Judul Video", "Jenis", "ID Komentar",
     "ID Komentar Induk", "Penulis", "ID Channel Penulis", "Isi Komentar",
     "Jumlah Like Komentar", "Jumlah Balasan", "Tanggal Komentar (UTC)",
     "Tanggal Diedit (UTC)",
 ]
-KOLOM_TRANSKRIP = ["No", "Nama Wisata", "Video ID", "Judul Video", "Bahasa",
+KOLOM_TRANSKRIP = ["No", "Kelompok", "Video ID", "Judul Video", "Bahasa",
                    "Otomatis", "Bagian", "Transkrip"]
 LEBAR_KOLOM = {
-    "Nama Wisata": 28, "Kab/Kota": 18, "Kategori": 16, "Kata Kunci": 34, "Status": 20,
+    "Kelompok": 28, "Jenis Sumber": 14, "Kab/Kota": 18, "Kategori": 16, "Kata Kunci": 34,
+    "Status": 20,
     "Video ID": 14, "URL": 44, "Judul": 50, "Judul Video": 50, "Nama Channel": 24,
     "Tanggal Upload (UTC)": 20, "Status Komentar": 20, "Deskripsi": 60, "Tag": 40,
     "Topik": 30, "Thumbnail": 44, "Lokasi Rekam (lat, long)": 22, "Channel ID": 26,
@@ -695,7 +699,7 @@ def dari_tabel(baris_baris):
             peta[jenis] = i
     if "nama" in peta:
         kolom = peta
-        nama_kolom = {"no": "No", "nama": "Nama Wisata", "lokasi": "Kab/Kota",
+        nama_kolom = {"no": "No", "nama": "Kelompok (nama)", "lokasi": "Kab/Kota",
                       "kategori": "Kategori", "kata_kunci": "Kata Kunci"}
         print("Kolom input dikenali dari judul: " + ", ".join(
             f"{nama_kolom[k]} = kolom {get_column_letter(i + 1)} ('{judul[i]}')"
@@ -706,7 +710,7 @@ def dari_tabel(baris_baris):
         if "kata_kunci" in peta:
             kolom["kata_kunci"] = peta["kata_kunci"]
         print("Judul kolom nama tidak dikenali; kolom dibaca berdasarkan posisi "
-              "(A No, B Nama Wisata, C Kab/Kota, D Kategori).")
+              "(A No, B Nama -> Kelompok, C Kab/Kota, D Kategori).")
 
     def sel(b, jenis):
         i = kolom.get(jenis)
@@ -782,7 +786,7 @@ def dari_channel(nilai_nilai):
             print(f"! '{t}' tidak dikenali sebagai channel (pakai handle, ID UC..., atau URL "
                   "youtube.com/@handle / youtube.com/channel/UC...); dilewati")
             continue
-        hasil.append({"no": len(hasil) + 1, "nama": t, "lokasi": "", "kategori": "Channel",
+        hasil.append({"no": len(hasil) + 1, "nama": t, "lokasi": "", "kategori": "",
                       "kata_kunci": t, "jenis": "channel", "ref": t})
     return hasil
 
@@ -1532,8 +1536,9 @@ def susun_baris(a, st, wisata, video, nama_kategori, channel, komentar, status_k
     """Langkah 5: susun baris sheet Video (dict per kolom), Komentar, dan Transkrip."""
     baris_video, baris_komentar, baris_transkrip = [], [], []
     for w in wisata:
-        awal = {"No": w["no"], "Nama Wisata": w["nama"], "Kab/Kota": w["lokasi"],
-                "Kategori": w["kategori"], "Kata Kunci": w["q"]}
+        awal = {"No": w["no"], "Kelompok": w["nama"],
+                "Jenis Sumber": JENIS_SUMBER.get(w.get("jenis", "cari")),
+                "Kab/Kota": w["lokasi"], "Kategori": w["kategori"], "Kata Kunci": w["q"]}
         ids = w["video_ids"]
         if not ids:
             if ids is None:
