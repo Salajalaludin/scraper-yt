@@ -199,8 +199,8 @@ python scrape.py --input keyword.txt --format csv
 # Beberapa kata kunci langsung, hasil dalam Excel dan JSON
 python scrape.py --kata-kunci "Pantai Anyer" "Curug Lalay" --format xlsx,json
 
-# Lewati Shorts dan video lama, urutkan berdasarkan jumlah views
-python scrape.py --skip-shorts --setelah-tanggal 2023-01-01 --urutan-video viewCount
+# Lewati Shorts, hanya video tahun 2023, urutkan berdasarkan jumlah views
+python scrape.py --skip-shorts --setelah-tanggal 2023-01-01 --sebelum-tanggal 2024-01-01 --urutan-video viewCount
 
 # Hemat kuota: maks. 200 komentar per video, maks. 20 balasan per komentar
 python scrape.py --max-komentar 200 --max-balasan 20
@@ -213,6 +213,35 @@ python scrape.py --ambil-transkrip --format semua
 ```
 
 Daftar lengkap opsi: `python scrape.py --help`.
+
+### Rentang waktu
+
+Tanggal ditulis `YYYY-MM-DD` dan dibaca dalam UTC. Batas bawah **termasuk**
+tanggal itu, sedangkan batas atas **tidak termasuk** tanggal itu. Jadi Januari–Juni 2024
+ditulis `--setelah-tanggal 2024-01-01 --sebelum-tanggal 2024-07-01`.
+
+| Opsi | Menyaring | Cara kerja |
+|------|-----------|------------|
+| `--setelah-tanggal`, `--sebelum-tanggal` | Tanggal upload video | Pencarian: dikirim ke YouTube (tanpa tambahan kuota). `--channel`: playlist upload dibaca dari yang terbaru dan berhenti begitu video lebih tua dari batas bawah. `--video`: video di luar rentang dilewati dengan pesan. |
+| `--komentar-setelah`, `--komentar-sebelum` | Tanggal komentar | Komentar utama disaring berdasarkan tanggalnya; balasan disaring berdasarkan tanggalnya sendiri, dan balasan dari komentar di luar rentang tidak diambil. `--max-komentar` hanya menghitung komentar di dalam rentang. |
+
+```bash
+# Video Januari–Juni 2024 dari sebuah channel
+python scrape.py --channel namachannel --setelah-tanggal 2024-01-01 --sebelum-tanggal 2024-07-01 --max-video 50
+
+# Hanya komentar bulan Juni 2024, berhenti membaca begitu komentarnya lebih tua dari 1 Juni
+python scrape.py --komentar-setelah 2024-06-01 --komentar-sebelum 2024-07-01 --urutan-komentar time
+```
+
+- **Untuk komentar, pakai `--urutan-komentar time`.** Dengan urutan ini (terbaru
+  dulu), pengambilan berhenti begitu satu halaman penuh berisi komentar yang lebih
+  tua dari batas bawah. Dengan urutan default `relevance`, semua komentar tetap
+  diambil (dan memakan kuota) lalu disaring; script memberi catatan untuk kasus ini.
+- **Rentang lama pada `--channel`** mungkin perlu membaca banyak halaman playlist
+  dulu (1 unit per 50 video), karena playlist dibaca dari video terbaru. Contohnya,
+  rentang tahun 2020 pada channel yang rutin upload setiap hari.
+- Rentang ikut menjadi bagian kunci cache: pencarian, daftar video channel, dan
+  komentar dengan rentang berbeda disimpan terpisah dan tidak tercampur.
 
 ### Opsi
 
@@ -232,7 +261,8 @@ Daftar lengkap opsi: `python scrape.py --help`.
 | `--wilayah` | kosong | Ditambahkan ke kata kunci otomatis kalau belum ada, mis. `--wilayah Banten` |
 | `--max-video` | `5` | Video per tempat wisata / channel (maks. 50 untuk pencarian kata kunci) |
 | `--urutan-video` | `relevance` | `relevance`, `viewCount`, atau `date` |
-| `--setelah-tanggal` | – | Hanya video yang diupload sejak tanggal ini (`YYYY-MM-DD`) |
+| `--setelah-tanggal` | – | Batas bawah tanggal upload (`YYYY-MM-DD`, termasuk); semua mode |
+| `--sebelum-tanggal` | – | Batas atas tanggal upload (`YYYY-MM-DD`, tidak termasuk); semua mode |
 | `--skip-shorts` | – | Lewati YouTube Shorts |
 | `--min-durasi` | `0` | Lewati video yang lebih pendek dari sekian detik |
 | **Komentar** | | |
@@ -240,6 +270,8 @@ Daftar lengkap opsi: `python scrape.py --help`.
 | `--urutan-komentar` | `relevance` | `relevance` (teratas) atau `time` (terbaru) |
 | `--max-balasan` | `-1` | Balasan per komentar (`-1` = semua, `0` = tanpa balasan) |
 | `--tanpa-balasan` | – | Sama dengan `--max-balasan 0` |
+| `--komentar-setelah` | – | Batas bawah tanggal komentar (`YYYY-MM-DD`, termasuk) |
+| `--komentar-sebelum` | – | Batas atas tanggal komentar (`YYYY-MM-DD`, tidak termasuk) |
 | **Transkrip** | | |
 | `--ambil-transkrip` | – | Ambil transkrip/subtitle ke sheet `Transkrip` |
 | `--bahasa-transkrip` | `id,en` | Urutan bahasa transkrip yang dicari |
@@ -297,8 +329,9 @@ Kolom **Status** di sheet `Video`:
 | `Tidak Ditemukan` | Pencarian tidak memberi hasil |
 | `Tidak Ada Video Tersisa` | Semua hasil pencarian duplikat, tersaring, atau privat/terhapus |
 
-Kolom **Status Komentar**: `Diambil`, `Kosong`, `Dinonaktifkan`,
-`Video Tidak Ditemukan`, `Tidak Diizinkan`, `Belum Diambil`, atau
+Kolom **Status Komentar**: `Diambil`, `Kosong`, `Kosong di Rentang` (video punya
+komentar, tapi tidak ada yang masuk `--komentar-setelah`/`--komentar-sebelum`),
+`Dinonaktifkan`, `Video Tidak Ditemukan`, `Tidak Diizinkan`, `Belum Diambil`, atau
 `Tidak Diminta` (kalau `--max-komentar 0`).
 
 ### Batasan file Excel
@@ -386,10 +419,11 @@ Detail video dan data channel (views, like, subscriber) selalu diambil ulang di
 setiap run, jadi angkanya selalu terbaru. Tanggal pengambilan dicatat di kolom
 `Tanggal Scrape (UTC)` dan `Tanggal Scrape Komentar (UTC)`.
 
-Mengganti `--urutan-video` atau `--setelah-tanggal` memicu pencarian baru. Begitu
-juga untuk komentar: mengganti `--max-komentar`, `--urutan-komentar`, atau
-`--max-balasan` membuat komentar diambil ulang, karena cache disimpan per
-kombinasi opsi.
+Mengganti `--urutan-video`, `--setelah-tanggal`, atau `--sebelum-tanggal` memicu
+pencarian baru (dan pengambilan ulang daftar video channel). Begitu juga untuk
+komentar: mengganti `--max-komentar`, `--urutan-komentar`, `--max-balasan`,
+`--komentar-setelah`, atau `--komentar-sebelum` membuat komentar diambil ulang,
+karena cache disimpan per kombinasi opsi.
 
 ## Cara script memilih video
 
@@ -414,6 +448,8 @@ kombinasi opsi.
 | `API key diblokir oleh pembatasan key` | Periksa *Application restrictions* dan *API restrictions* key di Google Cloud Console |
 | `Kuota harian habis` | Tunggu reset kuota, lalu jalankan perintah yang sama |
 | `Batas kuota run ini tercapai` | `--batas-kuota` tercapai. Jalankan lagi (dengan batas yang sama atau lebih besar) untuk melanjutkan |
+| `--setelah-tanggal harus lebih awal dari --sebelum-tanggal` | Batas atas tidak termasuk tanggalnya, jadi untuk satu hari saja tulis mis. `--setelah-tanggal 2024-06-01 --sebelum-tanggal 2024-06-02` |
+| `... di luar rentang tanggal` | Video dari `--video` diupload di luar `--setelah-tanggal`/`--sebelum-tanggal`, jadi dilewati |
 | `Judul kolom nama tidak dikenali` | Beri kolom nama tempat judul yang memuat kata "Nama", atau susun kolom sesuai posisi A–D |
 | `Channel '...' tidak ditemukan` | Periksa handle atau ID channel. URL lama `youtube.com/c/...` tidak didukung; pakai handle |
 | `argument --channel: expected at least one argument` | PowerShell membuang `@nama` tanpa tanda kutip. Tulis tanpa `@` atau dengan tanda kutip: `--channel '@nama'` |

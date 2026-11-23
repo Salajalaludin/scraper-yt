@@ -35,6 +35,10 @@ Kenyamanan: --batas-kuota 5000 (berhenti rapi di batas), --workers 4 (komentar p
 Ctrl+C menyimpan hasil yang sudah terambil, dan komentar video yang terpotong dilanjutkan
 dari checkpoint di run berikutnya.
 
+Rentang waktu (UTC, batas bawah termasuk, batas atas tidak): --setelah-tanggal /
+--sebelum-tanggal untuk tanggal upload video (semua mode), dan --komentar-setelah /
+--komentar-sebelum untuk tanggal komentar.
+
 Hasil: hasil_youtube.xlsx (sheet "Video", "Komentar", dan "Transkrip" kalau diminta).
 Format lain lewat --format: csv, tsv, json, jsonl, atau beberapa sekaligus (xlsx,csv).
 
@@ -514,6 +518,21 @@ def tanggal(iso):
     return iso.replace("T", " ").replace("Z", "") if iso else None
 
 
+def dalam_rentang(iso, setelah=None, sebelum=None):
+    """True kalau tanggal ISO (mis. 2024-03-05T10:20:30Z) ada di rentang setelah <= t < sebelum.
+
+    Batas berupa YYYY-MM-DD (UTC, tingkat hari): `setelah` inklusif, `sebelum` eksklusif,
+    jadi Jan-Jun 2024 = setelah 2024-01-01, sebelum 2024-07-01. Tanggal kosong = di luar
+    rentang kalau ada batas.
+    """
+    if not (setelah or sebelum):
+        return True
+    if not iso:
+        return False
+    hari = iso[:10]
+    return (not setelah or hari >= setelah) and (not sebelum or hari < sebelum)
+
+
 def sekarang_utc():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -838,12 +857,14 @@ def kata_kunci(w, wilayah):
     return rapikan(q)
 
 
-def kunci_pencarian(q, urutan, setelah):
+def kunci_pencarian(q, urutan, setelah, sebelum=None):
     """Kunci cache pencarian. Untuk opsi default sama persis dengan versi lama."""
     if urutan != "relevance":
         q += f" [urutan={urutan}]"
     if setelah:
         q += f" [setelah={setelah}]"
+    if sebelum:
+        q += f" [sebelum={sebelum}]"
     return q
 
 
@@ -881,8 +902,13 @@ def kunci_channel(ref):
     return f"[channel] {param}={nilai if param == 'id' else nilai.lower()}"
 
 
-def ambil_upload_channel(st, ref, perlu):
-    """Video terbaru sebuah channel lewat playlist uploads (1 unit + 1 unit per 50 video)."""
+def ambil_upload_channel(st, ref, perlu, setelah=None, sebelum=None):
+    """Video terbaru sebuah channel lewat playlist uploads (1 unit + 1 unit per 50 video).
+
+    Dengan rentang tanggal (YYYY-MM-DD, UTC), hanya video dengan setelah <= tanggal upload
+    < sebelum yang diambil. Playlist uploads urut dari yang terbaru, jadi pembacaan berhenti
+    begitu bertemu video yang lebih tua dari `setelah`.
+    """
     param, nilai = jenis_channel(ref)
     data = api_get("channels", st.keys, part="snippet,contentDetails", **{param: nilai})
     items = data.get("items") or []
@@ -891,7 +917,7 @@ def ambil_upload_channel(st, ref, perlu):
         return {"ids": [], "habis": True, "judul": None}
     ch = items[0]
     uploads = ch.get("contentDetails", {}).get("relatedPlaylists", {}).get("uploads")
-    ids, token = [], None
+    ids, token, diperiksa, lewat_batas = [], None, 0, False
     while uploads and len(ids) < perlu:
         params = dict(part="contentDetails", playlistId=uploads, maxResults=50)
         if token:
@@ -904,12 +930,27 @@ def ambil_upload_channel(st, ref, perlu):
             token = None
             break
         items = d.get("items", [])
-        ids += [it["contentDetails"]["videoId"] for it in items
-                if it.get("contentDetails", {}).get("videoId")]
+        for it in items:
+            cd = it.get("contentDetails", {})
+            if not cd.get("videoId"):
+                continue
+            diperiksa += 1
+            if setelah or sebelum:
+                tgl = cd.get("videoPublishedAt")
+                if not tgl:
+                    continue  # privat/terhapus: tanggal upload tidak diketahui
+                if setelah and tgl[:10] < setelah:
+                    lewat_batas = True  # sisa playlist lebih tua lagi
+                    break
+                if not dalam_rentang(tgl, setelah, sebelum):
+                    continue
+            ids.append(cd["videoId"])
         token = d.get("nextPageToken")
-        if not token or not items:
+        if lewat_batas or not token or not items:
             break
-    return {"ids": list(dict.fromkeys(ids)), "habis": not token,
+    if (setelah or sebelum) and diperiksa:
+        print(f"  channel {ref}: {diperiksa} video diperiksa, {len(ids)} dalam rentang tanggal")
+    return {"ids": list(dict.fromkeys(ids)), "habis": lewat_batas or not token,
             "judul": ch.get("snippet", {}).get("title"), "channel_id": ch.get("id")}
 
 
@@ -929,11 +970,13 @@ def cari_video(a, st, wisata, cache):
             continue
         if jenis == "channel":
             perlu_ch = math.ceil((a.max_video + CADANGAN_PENCARIAN) / 50) * 50
-            kunci = kunci_channel(w["ref"])
+            kunci = kunci_pencarian(kunci_channel(w["ref"]), "relevance", a.setelah_tanggal,
+                                    a.sebelum_tanggal)
             isi = entri_cache(cache, kunci, perlu_ch)
             if isi is None and not st.quota_habis and not a.dry_run:
                 try:
-                    isi = ambil_upload_channel(st, w["ref"], perlu_ch)
+                    isi = ambil_upload_channel(st, w["ref"], perlu_ch, a.setelah_tanggal,
+                                               a.sebelum_tanggal)
                 except QuotaHabis as e:
                     st.quota_habis = True
                     print(f"! {alasan_berhenti(e)} saat mengambil daftar video channel.")
@@ -951,13 +994,15 @@ def cari_video(a, st, wisata, cache):
                           else "belum diambil")
             print(f"[{i}/{len(wisata)}] channel {w['ref']} -> {status}")
             continue
-        kunci = kunci_pencarian(q, a.urutan_video, a.setelah_tanggal)
+        kunci = kunci_pencarian(q, a.urutan_video, a.setelah_tanggal, a.sebelum_tanggal)
         hasil = cari_di_cache(cache, kunci, perlu)
         if hasil is None and not st.quota_habis and not a.dry_run:
             params = dict(part="id", q=q, type="video", maxResults=HASIL_PENCARIAN,
                           regionCode="ID", relevanceLanguage="id", order=a.urutan_video)
             if a.setelah_tanggal:
                 params["publishedAfter"] = f"{a.setelah_tanggal}T00:00:00Z"
+            if a.sebelum_tanggal:
+                params["publishedBefore"] = f"{a.sebelum_tanggal}T00:00:00Z"
             try:
                 data = api_get("search", st.keys, **params)
             except QuotaHabis as e:
@@ -1073,7 +1118,14 @@ def ambil_detail_video(a, st, wisata):
     shorts_sementara = {}
     jumlah_shorts_awal = len(cache_shorts)
 
+    rentang = (a.setelah_tanggal, a.sebelum_tanggal)
+
     def alasan_ditolak(v):
+        # Rentang tanggal upload: untuk --video (dan jaga-jaga untuk mode lain) dicek dari
+        # tanggal upload di detail video; pencarian & channel sudah menyaring lebih awal.
+        terbit = v.get("snippet", {}).get("publishedAt")
+        if any(rentang) and not dalam_rentang(terbit, *rentang):
+            return f"diupload {(terbit or '?')[:10]}, di luar rentang tanggal"
         detik = durasi_detik(v.get("contentDetails", {}).get("duration"))
         if a.min_durasi and (detik is None or detik < a.min_durasi):
             return f"durasi {durasi_teks(detik) or '?'} < {a.min_durasi} detik"
@@ -1081,7 +1133,7 @@ def ambil_detail_video(a, st, wisata):
             return "YouTube Shorts"
         return None
 
-    ekstra = CADANGAN_PENCARIAN if (a.skip_shorts or a.min_durasi) else 0
+    ekstra = CADANGAN_PENCARIAN if (a.skip_shorts or a.min_durasi or any(rentang)) else 0
     bisa_ambil = not st.quota_habis
     try:
         while True:
@@ -1232,7 +1284,8 @@ class ProgresKomentar:
                 tulis_json(self.path, self.data)
 
 
-def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None):
+def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None,
+                   rentang=None):
     """Ambil komentar utama (dan balasannya) untuk satu video.
 
     batas/max_balasan = None berarti semua. Mengembalikan (baris, lengkap, status).
@@ -1243,7 +1296,13 @@ def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None
     Kalau terhenti di tengah (QuotaHabis, Ctrl+C, error sementara), baris sampai halaman
     utuh terakhir disimpan ke `progres` dan exception-nya diteruskan (kecuali error
     sementara). Pemanggilan berikutnya dengan `progres` yang sama melanjutkan dari situ.
+
+    `rentang` = (setelah, sebelum) YYYY-MM-DD untuk tanggal komentar utama; balasan
+    disaring dengan tanggalnya sendiri, dan `batas` hanya menghitung komentar dalam rentang.
+    Dengan urutan "time" (terbaru dulu), pengambilan berhenti begitu satu halaman penuh
+    berisi komentar yang lebih tua dari `setelah`.
     """
+    rentang = rentang or (None, None)
     tanpa_balasan = max_balasan == 0
     bagian = "snippet" if tanpa_balasan else "snippet,replies"
     cp = progres.ambil(vid, opsi) if progres else None
@@ -1277,6 +1336,8 @@ def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None
             for it in items:
                 total_balasan = angka(it["snippet"].get("totalReplyCount")) or 0
                 induk = it["snippet"]["topLevelComment"]
+                if not dalam_rentang(induk["snippet"].get("publishedAt"), *rentang):
+                    continue
                 if induk["id"] in id_ada:
                     continue
                 id_ada.add(induk["id"])
@@ -1299,9 +1360,15 @@ def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None
                         if e.reason in ERROR_SEMENTARA:
                             lengkap = False
                 balasan = sorted(balasan, key=lambda b: b["snippet"].get("publishedAt", ""))
+                balasan = [b for b in balasan
+                           if dalam_rentang(b["snippet"].get("publishedAt"), *rentang)]
                 if max_balasan is not None:
                     balasan = balasan[:max_balasan]
                 daftar.extend(baris_komentar_dari(b, "Balasan") for b in balasan)
+            if (urutan == "time" and rentang[0] and items and all(
+                    (it["snippet"]["topLevelComment"]["snippet"].get("publishedAt") or "")[:10]
+                    < rentang[0] for it in items)):
+                break  # terbaru dulu: halaman berikutnya pasti lebih tua lagi
             token = data.get("nextPageToken")
             # Jaga-jaga kalau API memberi halaman kosong/token berulang: jangan loop selamanya
             if not token or not items:
@@ -1322,14 +1389,18 @@ def ambil_komentar(key, vid, batas, urutan, max_balasan, progres=None, opsi=None
             print(f"  ! Checkpoint komentar video {vid} tidak bisa dilanjutkan ({e}); "
                   "diambil dari awal")
             progres.hapus(vid, opsi)
-            return ambil_komentar(key, vid, batas, urutan, max_balasan, progres, opsi)
+            return ambil_komentar(key, vid, batas, urutan, max_balasan, progres, opsi,
+                                  rentang)
         simpan_checkpoint()
         print(f"! Komentar gagal untuk video {vid}: {e}")
         return daftar, False, "Belum Diambil"
     except (QuotaHabis, Dihentikan, KeyboardInterrupt, KonfigurasiSalah):
         simpan_checkpoint()
         raise
-    return daftar, lengkap, "Diambil" if daftar else "Kosong"
+    if daftar:
+        return daftar, lengkap, "Diambil"
+    # Bedakan "video tanpa komentar" dari "ada komentar, tapi tidak ada di rentang tanggal"
+    return daftar, lengkap, "Kosong di Rentang" if any(rentang) else "Kosong"
 
 
 def opsi_komentar(a):
@@ -1338,6 +1409,8 @@ def opsi_komentar(a):
             f"{'tanpa' if a.max_balasan == 0 else 'dengan'}-balasan")
     if a.max_balasan > 0:
         opsi += f"|maks-balasan={a.max_balasan}"
+    if a.komentar_setelah or a.komentar_sebelum:
+        opsi += f"|rentang={a.komentar_setelah or ''}..{a.komentar_sebelum or ''}"
     return opsi
 
 
@@ -1377,6 +1450,10 @@ def ambil_semua_komentar(a, st, video):
     opsi = opsi_komentar(a)
     cache_komentar = baca_cache_komentar(a.cache_komentar)
     progres = ProgresKomentar(a.cache_progres)
+    if a.komentar_setelah and a.urutan_komentar != "time":
+        print("Catatan: --komentar-setelah dengan --urutan-komentar relevance mengambil semua "
+              "komentar lalu menyaringnya. Pakai --urutan-komentar time supaya pengambilan "
+              "berhenti begitu melewati batas tanggal (lebih hemat kuota).")
 
     dari_cache, dilewati, antre = 0, 0, []
     for vid, v in video.items():
@@ -1421,7 +1498,8 @@ def ambil_semua_komentar(a, st, video):
                   "--max-komentar / --max-balasan kalau kuota terbatas.")
         try:
             baris, lengkap, st_komentar = ambil_komentar(
-                st.keys, vid, batas, a.urutan_komentar, max_balasan, progres, opsi)
+                st.keys, vid, batas, a.urutan_komentar, max_balasan, progres, opsi,
+                (a.komentar_setelah, a.komentar_sebelum))
         except QuotaHabis as e:
             st.quota_habis = True
             cp = progres.ambil(vid, opsi)
@@ -1815,6 +1893,13 @@ def perkiraan_kuota(a, wisata):
                          + (belum_cari + ch_belum) * a.max_video)
     total = belum_cari * 100 + unit_daftar_ch + unit_detail + unit_channel + unit_komentar
     print("\nPerkiraan kebutuhan kuota (dry run, tidak ada API yang dipanggil):")
+    if a.setelah_tanggal or a.sebelum_tanggal:
+        print(f"  Rentang upload  : {a.setelah_tanggal or '...'} s.d. sebelum "
+              f"{a.sebelum_tanggal or '...'} (channel dengan rentang lama bisa butuh lebih "
+              "banyak halaman playlist, 1 unit per 50 video)")
+    if a.komentar_setelah or a.komentar_sebelum:
+        print(f"  Rentang komentar: {a.komentar_setelah or '...'} s.d. sebelum "
+              f"{a.komentar_sebelum or '...'}")
     if cari:
         print(f"  Pencarian    : {belum_cari} kata kunci x 100 = {ribuan(belum_cari * 100)} "
               f"unit ({len(cari) - belum_cari} sudah ada di cache)")
@@ -1910,7 +1995,12 @@ def baca_argumen():
     g.add_argument("--urutan-video", choices=["relevance", "viewCount", "date"],
                    default="relevance", help="urutan hasil pencarian YouTube")
     g.add_argument("--setelah-tanggal", metavar="YYYY-MM-DD",
-                   help="hanya video yang diupload sejak tanggal ini")
+                   help="batas bawah: hanya video yang diupload sejak tanggal ini (UTC, "
+                        "termasuk tanggal itu). Berlaku untuk pencarian, --channel, dan --video")
+    g.add_argument("--sebelum-tanggal", metavar="YYYY-MM-DD",
+                   help="batas atas: hanya video yang diupload sebelum tanggal ini (UTC, tidak "
+                        "termasuk tanggal itu). Jan-Jun 2024 = --setelah-tanggal 2024-01-01 "
+                        "--sebelum-tanggal 2024-07-01")
     g.add_argument("--skip-shorts", action="store_true",
                    help="lewati YouTube Shorts (diganti hasil pencarian berikutnya)")
     g.add_argument("--min-durasi", type=int, default=0, metavar="DETIK",
@@ -1924,6 +2014,11 @@ def baca_argumen():
     k.add_argument("--max-balasan", type=int, default=-1,
                    help="maks. balasan per komentar (-1 = semua, 0 = tanpa balasan)")
     k.add_argument("--tanpa-balasan", action="store_true", help="sama dengan --max-balasan 0")
+    k.add_argument("--komentar-setelah", metavar="YYYY-MM-DD",
+                   help="batas bawah tanggal komentar (UTC, termasuk tanggal itu). Dengan "
+                        "--urutan-komentar time pengambilan berhenti begitu melewati batas ini")
+    k.add_argument("--komentar-sebelum", metavar="YYYY-MM-DD",
+                   help="batas atas tanggal komentar (UTC, tidak termasuk tanggal itu)")
 
     t = p.add_argument_group("transkrip (opsional, 0 kuota API)")
     t.add_argument("--ambil-transkrip", action="store_true",
@@ -1964,11 +2059,20 @@ def baca_argumen():
         sys.exit("--batas-kuota minimal 0 (0 = tanpa batas).")
     if a.min_durasi < 0 or a.max_komentar < -1 or a.max_balasan < -1:
         sys.exit("--min-durasi minimal 0; --max-komentar dan --max-balasan minimal -1.")
-    if a.setelah_tanggal:
-        try:
-            datetime.strptime(a.setelah_tanggal, "%Y-%m-%d")
-        except ValueError:
-            sys.exit("--setelah-tanggal harus berformat YYYY-MM-DD, misalnya 2023-01-31.")
+    for bawah, atas in (("setelah_tanggal", "sebelum_tanggal"),
+                        ("komentar_setelah", "komentar_sebelum")):
+        for nama in (bawah, atas):
+            nilai = getattr(a, nama)
+            if nilai:
+                try:
+                    # Dibakukan (mis. 2024-1-5 -> 2024-01-05) karena dibandingkan sebagai teks
+                    setattr(a, nama, datetime.strptime(nilai, "%Y-%m-%d").strftime("%Y-%m-%d"))
+                except ValueError:
+                    sys.exit(f"--{nama.replace('_', '-')} harus berformat YYYY-MM-DD, "
+                             f"misalnya 2023-01-31 (diberikan: {nilai}).")
+        if getattr(a, bawah) and getattr(a, atas) and getattr(a, bawah) >= getattr(a, atas):
+            sys.exit(f"--{bawah.replace('_', '-')} harus lebih awal dari "
+                     f"--{atas.replace('_', '-')} (batas atas tidak termasuk tanggal itu).")
     if a.tanpa_balasan:
         a.max_balasan = 0
     a.bahasa_transkrip = [x.strip() for x in a.bahasa_transkrip.split(",") if x.strip()]
