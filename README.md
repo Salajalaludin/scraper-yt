@@ -5,8 +5,10 @@ tempat wisata. Data diambil lewat YouTube Data API v3, lalu disimpan ke Excel
 (atau CSV) untuk diolah lebih lanjut, misalnya untuk analisis sentimen atau riset
 pariwisata.
 
-Untuk setiap tempat wisata, script mencari video yang relevan (default 5 video),
-lalu mengambil:
+Untuk setiap tempat wisata, script mencari video yang relevan (default 5 video).
+Kalau videonya sudah diketahui, script juga bisa langsung mengambil video dari
+daftar URL atau video terbaru dari channel tertentu, yang jauh lebih hemat kuota.
+Untuk setiap video, script mengambil:
 
 - **Data video:** judul, channel, tanggal upload, views, like, jumlah komentar,
   durasi, kategori, deskripsi, tag, bahasa, kualitas, subtitle, topik, thumbnail,
@@ -66,18 +68,26 @@ YOUTUBE_API_KEY_2=KEY_KEDUA
 
 ### 2. Daftar tempat wisata / kata kunci
 
-Ada tiga cara memberi daftar yang akan dicari.
+Ada tiga cara memberi daftar yang akan dicari, ditambah dua cara mengambil video
+tanpa pencarian (lihat [Tanpa pencarian](#tanpa-pencarian---video-dan---channel)).
 
 **a. Tabel Excel atau CSV** (`.xlsx`, `.csv`, `.tsv`). Default-nya file
 `Data Nama Wisata.xlsx`; file lain bisa dipilih dengan `--input`. Baris pertama
-adalah judul kolom dan dilewati. Kolom dibaca berdasarkan posisinya:
+adalah judul kolom. Kolom dikenali dari judulnya, jadi urutannya bebas dan kolom
+yang tidak dipakai boleh tidak ada:
 
-| Kolom | Isi                    | Contoh       |
-|-------|------------------------|--------------|
-| A     | Nomor                  | 1            |
-| B     | Nama tempat wisata     | Pantai Anyer |
-| C     | Kabupaten/kota         | Serang       |
-| D     | Kategori (opsional)    | Pantai       |
+| Isi | Judul yang dikenali (huruf besar/kecil bebas) | Contoh isi |
+|-----|-----------------------------------------------|------------|
+| Nama tempat wisata (wajib) | memuat "nama", atau Wisata, Tempat Wisata, Objek Wisata, Destinasi | Pantai Anyer |
+| Kabupaten/kota | memuat "kab", "kota", "lokasi", atau "daerah" | Serang |
+| Kategori | memuat "kategori" atau "jenis" | Pantai |
+| Nomor | No, No., Nomor | 1 |
+| Kata kunci sendiri | Kata Kunci, Keyword, Query | lihat di bawah |
+
+Kalau kolom nama tidak dikenali dari judulnya, kolom dibaca berdasarkan posisi:
+A Nomor, B Nama, C Kab/Kota, D Kategori. Script menampilkan kolom mana yang
+dipakai untuk setiap isi, jadi periksa baris itu di awal output. Kalau tidak ada
+kolom nomor, baris diberi nomor urut.
 
 Kata kunci pencarian dibentuk otomatis dari `nama + kab/kota`, misalnya
 `Pantai Anyer Serang`. Dengan `--wilayah`, nama provinsi/daerah ikut ditambahkan
@@ -119,6 +129,40 @@ Kata kunci dari file `.txt` dan `--kata-kunci` dipakai apa adanya (`--wilayah`
 tidak ditambahkan) dan sekaligus menjadi isi kolom "Nama Wisata" di hasil.
 Kata kunci yang sama hanya dicari sekali.
 
+### Tanpa pencarian: `--video` dan `--channel`
+
+Pencarian memakan 100 unit kuota per kata kunci. Kalau video atau channel-nya
+sudah diketahui, ambil langsung:
+
+```bash
+# Video tertentu: URL (watch, youtu.be, shorts, embed, live), ID, atau file berisi daftarnya
+python scrape.py --video https://youtu.be/AAAAAAAAAAA "https://www.youtube.com/watch?v=BBBBBBBBBBB"
+python scrape.py --video daftar_video.txt
+
+# Video terbaru dari channel: @handle, ID UC..., atau URL channel
+python scrape.py --channel @namachannel https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxx --max-video 20
+```
+
+| Mode | Biaya untuk mendapatkan daftar video | Di kolom "Nama Wisata" |
+|------|--------------------------------------|------------------------|
+| `--video` | 0 unit (semua video yang diminta diambil) | `Video langsung` |
+| `--channel` | 1 unit + 1 unit per 50 video | nama channel |
+| kata kunci | 100 unit per kata kunci | nama tempat / kata kunci |
+
+- File untuk `--video` / `--channel` boleh berupa `.txt` atau `.csv`; setiap
+  URL/ID dipisah baris baru, spasi, koma, atau titik koma. Entri yang tidak
+  dikenali dilewati dengan pesan.
+- `--channel` mengambil `--max-video` video terbaru dari playlist upload
+  channel. Batas 50 hanya berlaku untuk pencarian kata kunci, jadi untuk channel
+  boleh lebih, misalnya `--max-video 200`.
+- Daftar video channel disimpan di cache seperti hasil pencarian, supaya run
+  lanjutan memakai daftar yang sama walaupun channel mengunggah video baru.
+  Hapus entri `[channel] ...` di `cache/cache_pencarian.json` untuk memperbaruinya.
+- `--video`, `--channel`, dan `--kata-kunci` bisa digabung dalam satu perintah;
+  `--input` diabaikan kalau salah satunya dipakai. Video yang muncul di lebih dari
+  satu kelompok hanya dipakai di kelompok pertama (urutan: kata kunci, channel,
+  video).
+
 ## Cara pakai
 
 Cek dulu perkiraan kuota yang dibutuhkan. Langkah ini tidak memanggil API, jadi
@@ -152,6 +196,9 @@ python scrape.py --skip-shorts --setelah-tanggal 2023-01-01 --urutan-video viewC
 # Hemat kuota: maks. 200 komentar per video, maks. 20 balasan per komentar
 python scrape.py --max-komentar 200 --max-balasan 20
 
+# Pakai paling banyak 5.000 unit hari ini, ambil komentar 4 video sekaligus
+python scrape.py --batas-kuota 5000 --workers 4
+
 # Ambil transkrip juga, simpan ke semua format
 python scrape.py --ambil-transkrip --format semua
 ```
@@ -164,13 +211,17 @@ Daftar lengkap opsi: `python scrape.py --help`.
 |------|---------|------------|
 | `--input` | `Data Nama Wisata.xlsx` | Daftar wisata/kata kunci: `.xlsx`, `.csv`, `.tsv`, atau `.txt` |
 | `--kata-kunci` | – | Ketik kata kunci langsung; `--input` diabaikan |
+| `--video` | – | Ambil video tertentu tanpa pencarian (URL, ID, atau file daftar) |
+| `--channel` | – | Ambil video terbaru dari channel (@handle, ID UC..., URL, atau file daftar) |
 | `--output` | `hasil_youtube.xlsx` | Nama file hasil (ekstensinya menentukan format kalau `--format` tidak diisi) |
 | `--format` | `xlsx` | `xlsx`, `csv`, `tsv`, `json`, `jsonl`, atau beberapa dipisah koma (`xlsx,csv`); juga `keduanya` (= `xlsx,csv`) dan `semua` |
 | `--dry-run` | – | Hanya hitung perkiraan kuota, tanpa memanggil API |
 | `--api-key` | dari `.env` | API key (bisa dipisah koma atau diulang) |
+| `--batas-kuota` | tanpa batas | Berhenti rapi sebelum pemakaian kuota run ini melewati sekian unit |
+| `--workers` | `1` | Jumlah request paralel untuk komentar dan cek Shorts (3–5 disarankan) |
 | **Pencarian** | | |
 | `--wilayah` | kosong | Ditambahkan ke kata kunci otomatis kalau belum ada, mis. `--wilayah Banten` |
-| `--max-video` | `5` | Video per tempat wisata (1–50) |
+| `--max-video` | `5` | Video per tempat wisata / channel (maks. 50 untuk pencarian kata kunci) |
 | `--urutan-video` | `relevance` | `relevance`, `viewCount`, atau `date` |
 | `--setelah-tanggal` | – | Hanya video yang diupload sejak tanggal ini (`YYYY-MM-DD`) |
 | `--skip-shorts` | – | Lewati YouTube Shorts |
@@ -220,6 +271,7 @@ Kolom **Status** di sheet `Video`:
 | `OK` | Data video lengkap |
 | `Detail Belum Diambil` | Video terpilih, tapi detailnya belum diambil (biasanya kuota habis) |
 | `Belum Dicari` | Tempat ini belum dicari |
+| `Belum Diproses` | Sudah dicari, tapi program dihentikan sebelum videonya dipilih |
 | `Tidak Ditemukan` | Pencarian tidak memberi hasil |
 | `Tidak Ada Video Tersisa` | Semua hasil pencarian duplikat, tersaring, atau privat/terhapus |
 
@@ -244,7 +296,9 @@ Cloud. Kuota direset setiap tengah malam waktu Pasifik (sekitar pukul 14.00–15
 
 | Permintaan | Biaya |
 |------------|-------|
-| Pencarian video (per tempat wisata) | 100 unit |
+| Pencarian video (per kata kunci) | 100 unit |
+| Daftar video channel (`--channel`) | 1 unit + 1 unit per 50 video |
+| Daftar video langsung (`--video`) | 0 unit |
 | Detail video / data channel | 1 unit per 50 video/channel |
 | Komentar | 1 unit per 100 komentar utama |
 | Balasan komentar | 1 unit per komentar yang balasannya lebih dari 5 |
@@ -255,25 +309,54 @@ untuk pencarian. Hasil pencarian disimpan di cache, jadi setiap tempat hanya
 dicari sekali.
 
 Komentar juga bisa mahal. Dengan default `--max-komentar -1` (semua komentar),
-satu video viral bisa menghabiskan ribuan unit. Kalau kuota habis di tengah
-sebuah video, komentar video itu dibuang dan diambil ulang di run berikutnya.
-Script memberi peringatan untuk video dengan 5.000 komentar atau lebih. Batasi
-dengan `--max-komentar` dan `--max-balasan` kalau kuota terbatas.
+satu video viral bisa menghabiskan ribuan unit. Script memberi peringatan untuk
+video dengan 5.000 komentar atau lebih. Batasi dengan `--max-komentar` dan
+`--max-balasan` kalau kuota terbatas.
+
+Supaya satu run tidak menghabiskan seluruh jatah harian proyek, pakai
+`--batas-kuota`, misalnya `--batas-kuota 5000`. Script berhenti rapi sebelum
+request berikutnya melewati batas itu, menyimpan hasil sebagai
+`_belum_lengkap`, dan melanjutkan di run berikutnya. Angka ini perkiraan; dengan
+`--workers` bisa lebih beberapa unit karena beberapa request sudah berjalan
+bersamaan.
 
 Di akhir setiap run, script menampilkan perkiraan kuota yang terpakai.
 
+### Mempercepat dengan `--workers`
+
+Secara default komentar diambil satu video demi satu video. Dengan
+`--workers 4`, empat video diproses bersamaan, sehingga waktu tunggu jaringan
+turun sekitar 3–4 kali lipat pada ratusan video. Cek Shorts juga ikut paralel.
+Kuota yang dipakai sama saja. Jangan terlalu besar (maksimal 16); 3–5 biasanya
+sudah cukup dan tidak memicu pembatasan dari YouTube. Transkrip tetap diambil satu
+per satu supaya tidak diblokir.
+
 ## Melanjutkan run dan cache
 
-Kalau kuota habis atau ada error sementara, hasil disimpan sebagai
-`hasil_youtube_belum_lengkap.xlsx`, disertai daftar apa saja yang belum diambil.
-Jalankan lagi perintah yang sama (besok, kalau kuota habis). Yang sudah ada di
-cache tidak diambil ulang. Setelah semuanya lengkap, hasil disimpan sebagai
-`hasil_youtube.xlsx`.
+Kalau kuota habis, `--batas-kuota` tercapai, atau ada error sementara, hasil
+disimpan sebagai `hasil_youtube_belum_lengkap.xlsx`, disertai daftar apa saja
+yang belum diambil. Jalankan lagi perintah yang sama (besok, kalau kuota habis).
+Yang sudah ada di cache tidak diambil ulang. Setelah semuanya lengkap, hasil
+disimpan sebagai `hasil_youtube.xlsx`.
+
+**Berhenti di tengah dengan Ctrl+C** juga aman. Script berhenti setelah request
+yang sedang berjalan, menyimpan semua yang sudah terambil ke file
+`_belum_lengkap`, dan menampilkan ringkasan kuota. Tekan Ctrl+C sekali lagi
+kalau ingin langsung keluar tanpa menyimpan file hasil; cache tetap aman.
+
+**Checkpoint komentar:** kalau sebuah video berhenti di tengah pengambilan
+komentar (kuota habis, Ctrl+C, atau error jaringan), komentar yang sudah
+terambil sampai halaman terakhir yang utuh disimpan bersama posisi halamannya.
+Run berikutnya melanjutkan dari situ, tidak mengulang dari halaman pertama. Untuk
+video berisi 20.000 komentar, ini menghemat ratusan unit. Komentar yang sama
+tidak diambil dua kali, walaupun urutan komentar sempat bergeser. Kalau posisi
+halamannya sudah tidak berlaku, video itu diambil ulang dari awal.
 
 | File cache | Isi | Hapus kalau ingin… |
 |------------|-----|--------------------|
-| `cache/cache_pencarian.json` | Hasil pencarian per kata kunci | Mencari ulang (memakai 100 unit per tempat) |
+| `cache/cache_pencarian.json` | Hasil pencarian per kata kunci dan daftar video channel | Mencari ulang (memakai 100 unit per kata kunci) |
 | `cache/cache_komentar_youtube.jsonl` | Komentar per video | Mengambil komentar terbaru |
+| `cache/cache_komentar_progres.json` | Checkpoint komentar video yang belum selesai | Mengulang video itu dari halaman pertama |
 | `cache/cache_transkrip.jsonl` | Transkrip per video | Mengambil ulang transkrip |
 | `cache/cache_shorts.json` | Hasil cek Shorts | Mengecek ulang status Shorts |
 
@@ -308,6 +391,9 @@ kombinasi opsi.
 | `YouTube Data API v3 belum diaktifkan` | Aktifkan YouTube Data API v3 di proyek Google Cloud pemilik key |
 | `API key diblokir oleh pembatasan key` | Periksa *Application restrictions* dan *API restrictions* key di Google Cloud Console |
 | `Kuota harian habis` | Tunggu reset kuota, lalu jalankan perintah yang sama |
+| `Batas kuota run ini tercapai` | `--batas-kuota` tercapai. Jalankan lagi (dengan batas yang sama atau lebih besar) untuk melanjutkan |
+| `Judul kolom nama tidak dikenali` | Beri kolom nama tempat judul yang memuat kata "Nama", atau susun kolom sesuai posisi A–D |
+| `Channel '...' tidak ditemukan` | Periksa @handle atau ID channel. URL lama `youtube.com/c/...` tidak didukung; pakai @handle |
 | `File cache ... rusak` | Perbaiki file itu, atau hapus/ganti namanya untuk mulai dari awal |
 | `YouTube memblokir permintaan transkrip` | YouTube membatasi IP Anda. Coba lagi nanti; transkrip yang sudah diambil tetap tersimpan |
 
